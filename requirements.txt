@@ -1,0 +1,14 @@
+streamlit>=1.50
+streamlit-folium>=0.28
+folium>=0.19
+branca>=0.8
+numpy>=2.0
+pandas>=2.2
+numba>=0.61
+rasterio>=1.4
+geopandas>=1.0
+shapely>=2.0
+pyproj>=3.6
+plotly>=6.0
+matplotlib>=3.9
+openpyxl>=3.1
