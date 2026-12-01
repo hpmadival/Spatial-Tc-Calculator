@@ -16,7 +16,7 @@ Most tools give time of concentration (Tc) as one number. This app also gives yo
 
 A step bar at the top shows where you are. Each step opens once the step before it is done, and **Back / Next** buttons move you along.
 
-1. **Location.** Click the outlet on the map, upload a catchment boundary, or try the sample DEM. Choose Copernicus 30 m (downloaded automatically) or upload your own DEM.
+1. **Location.** Use the map tools (same as IMD Data Puller): 📍 place the outlet, ⬠ or ▭ draw the catchment outline, 🔍 search a place. Or type coordinates, upload a boundary file, or try the sample DEM. Choose Copernicus 30 m (downloaded automatically) or upload your own DEM.
 2. **Terrain and streams.** Check the traced catchment, the streams (thicker = higher Strahler order), the subbasins and the longest flow path. Change the subbasin size if needed.
 3. **Flow speeds.** Choose land cover, channel threshold, Manning's n and channel size. See the flow speed of every cell.
 4. **Travel time and Tc.** Travel-time map with colour bands and labelled isochrones. Click any point to see its travel time and the path to the outlet. Compare Tc from 8 methods.
@@ -35,6 +35,14 @@ streamlit run app.py
 ```
 
 The first run takes about 10 to 20 seconds longer while the fast terrain functions are compiled.
+
+## Light and dark mode
+
+Use the ☀️ Light / 🌙 Dark / 💻 System switch at the top right. Every map also has a background picker: Light map, Dark map, Street map or Satellite. The colours are set in `.streamlit/config.toml`.
+
+## Updating the app on Streamlit Cloud
+
+Replace **all** files, including `.streamlit/config.toml`, then **reboot** the app (Manage app → ⋮ → Reboot app). If the server still holds an older copy of a file, the app reloads it automatically and, if that is not enough, tells you which file is out of date.
 
 ## Put it online (Streamlit Community Cloud)
 

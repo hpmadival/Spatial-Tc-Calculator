@@ -27,11 +27,25 @@ import rasterio.warp
 import streamlit as st
 from branca.colormap import StepColormap
 from rasterio import features
+from folium.plugins import Draw, Fullscreen, Geocoder, MousePosition
+from shapely.geometry import shape
 from streamlit_folium import st_folium
+
+import importlib
+import json
 
 import geo_io
 import tc_core
 import tc_formulas
+
+# If the server still holds an older copy of these files in memory (this happens after
+# replacing files on Streamlit Cloud without rebooting), load the new copies.
+NEEDED = {tc_core: ["terrain", "travel", "clark_uh", "scenario_k"],
+          geo_io: ["terrain_layers", "isochrone_lines", "smooth_in_mask"],
+          tc_formulas: ["idf_formula", "rational_q"]}
+for _mod, _names in NEEDED.items():
+    if not all(hasattr(_mod, n) for n in _names):
+        importlib.reload(_mod)
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SAMPLE_DEM = os.path.join(APP_DIR, "sample_data", "sample_dem.tif")
@@ -68,9 +82,10 @@ st.set_page_config(page_title="Spatial Tc Calculator", page_icon="⏱️", layou
 st.markdown(
     """
     <style>
-    .block-container {padding-top: 1.2rem; max-width: 1500px;}
+    .block-container {padding-top: 3.2rem; max-width: 1500px;}
     div[data-testid="stMetricValue"] {font-size: 1.45rem;}
-    .step-lead {color: #444; font-size: 1.02rem; margin: -0.4rem 0 0.6rem 0;}
+    .step-lead {opacity: 0.8; font-size: 1.02rem; margin: -0.4rem 0 0.6rem 0;}
+    .hint {opacity: 0.75; font-size: 0.92rem;}
     .maplabel {font: 600 11px/1.1 sans-serif; color: #191919; white-space: nowrap;
                text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff;}
     .sublabel {font: 700 11px/18px sans-serif; color: #191919; background: #fff; border: 1.5px solid #2b2b2b;
@@ -98,24 +113,33 @@ def _keep(name, v):
     return v
 
 
+def _seed(name, default, options=None):
+    """Give a widget its remembered value before it is drawn. (Setting the widget's
+    own key is the reliable way to change what it shows, e.g. after a map click.)"""
+    key = "w_" + name
+    if key not in ss:
+        ss[key] = P(name, default)
+    if options is not None and ss[key] not in options:
+        ss[key] = options[0]
+    return key
+
+
 def num(label, name, lo, hi, default, step, fmt=None, help=None, container=st):
-    v = container.number_input(label, lo, hi, value=P(name, default), step=step, format=fmt,
-                               help=help, key="w_" + name)
+    v = container.number_input(label, lo, hi, step=step, format=fmt, help=help, key=_seed(name, default))
     return _keep(name, v)
 
 
 def sel(label, name, options, default, help=None, container=st, radio=False, horizontal=False):
-    cur = P(name, default)
-    idx = options.index(cur) if cur in options else 0
+    key = _seed(name, default, options)
     if radio:
-        v = container.radio(label, options, index=idx, help=help, key="w_" + name, horizontal=horizontal)
+        v = container.radio(label, options, help=help, key=key, horizontal=horizontal)
     else:
-        v = container.selectbox(label, options, index=idx, help=help, key="w_" + name)
+        v = container.selectbox(label, options, help=help, key=key)
     return _keep(name, v)
 
 
 def sld(label, name, lo, hi, default, step, help=None, container=st):
-    v = container.slider(label, lo, hi, value=P(name, default), step=step, help=help, key="w_" + name)
+    v = container.slider(label, lo, hi, step=step, help=help, key=_seed(name, default))
     return _keep(name, v)
 
 
@@ -131,7 +155,7 @@ def explain(text):
 
 # defaults for everything (so later steps work even if a widget was never shown)
 DEFAULTS = dict(
-    mode="Click an outlet on the map", lat=14.2800, lon=74.7900, snap=300, dem_mode="Download Copernicus 30 m automatically",
+    mode="Place an outlet point", lat=14.2800, lon=74.7900, snap=300, dem_mode="Download Copernicus 30 m automatically",
     half_km=20, resolution="Automatic", subbasin_km2=0.0,
     land="Short grass pasture", channel_km2=0.5, channel_n=0.035, depth_a=0.2, depth_b=0.3, n_bands=10,
     cn=70, runoff_c=0.3, kerby_n=0.4, tc_pick="Velocity method (this map)", r_ratio=0.5,
@@ -143,14 +167,63 @@ for k_, v_ in DEFAULTS.items():
     P(k_, v_)
 if "pending_click" in ss:
     ss["p_lat"], ss["p_lon"] = ss.pop("pending_click")
-    ss.pop("w_lat", None)
-    ss.pop("w_lon", None)
+    ss["w_lat"], ss["w_lon"] = ss["p_lat"], ss["p_lon"]
+if "pending_mode" in ss:
+    ss["p_mode"] = ss["w_mode"] = ss.pop("pending_mode")
 
 
 # ---------------------------------------------------------------------------
 # Header and step bar
 # ---------------------------------------------------------------------------
-st.title("Spatial Time of Concentration Calculator")
+def dark_mode():
+    try:
+        return (st.context.theme.type or "light") == "dark"
+    except Exception:
+        return False
+
+
+missing = [f"{m.__name__}.{n}" for m, ns in NEEDED.items() for n in ns if not hasattr(m, n)]
+if missing:
+    st.error("This app folder mixes old and new files (missing: " + ", ".join(missing) + "). "
+             "Replace **all** files from the new version (app.py, tc_core.py, geo_io.py, tc_formulas.py, "
+             "help.md, requirements.txt, .streamlit/config.toml), then reboot the app "
+             "(Streamlit Cloud: Manage app → ⋮ → Reboot app).")
+    st.stop()
+
+head_l, head_r = st.columns([3, 1])
+head_l.markdown("## ⏱️ Spatial Time of Concentration Calculator")
+THEMES = {"☀️ Light": "Light", "🌙 Dark": "Dark", "💻 System": "System"}
+if "theme_choice" not in ss:
+    ss.theme_choice = "🌙 Dark" if dark_mode() else "☀️ Light"
+    ss.theme_applied = ss.theme_choice
+choice = head_r.segmented_control("Theme", list(THEMES), key="theme_choice", width="stretch",
+                                  label_visibility="collapsed",
+                                  help="Light, dark, or follow your computer's setting (System).")
+if choice and choice != ss.get("theme_applied"):
+    ss.theme_applied = choice
+    # Streamlit has no command to change the theme, so this presses its own theme
+    # button (in the ⋮ menu) for the visitor, then closes the menu again.
+    st.html(f"""<script>
+    (async () => {{
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const doc = document;
+      const menuBtn = doc.querySelector('[data-testid="stMainMenu"] button') || doc.querySelector('[data-testid="stMainMenu"]');
+      if (!menuBtn) return;
+      const item = () => doc.querySelector('[data-testid="stMainMenuItem-theme-{THEMES[choice]}"]');
+      const isOpen = () => !!doc.querySelector('[data-testid^="stMainMenuItem"]');
+      if (!isOpen()) menuBtn.click();
+      for (let i = 0; i < 40 && !item(); i++) await wait(25);
+      if (item()) item().click();
+      await wait(60);
+      for (let i = 0; i < 5 && isOpen(); i++) {{
+        const el = doc.querySelector('[data-testid^="stMainMenuItem"]') || doc.body;
+        el.dispatchEvent(new KeyboardEvent('keydown', {{key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true}}));
+        await wait(60);
+        if (isOpen()) {{ menuBtn.click(); await wait(80); }}
+      }}
+    }})();
+    </script>""", unsafe_allow_javascript=True)
+
 cols = st.columns(len(STEPS))
 for i, name in enumerate(SHORT, start=1):
     done = i < ss.step and i <= ss.maxstep
@@ -329,17 +402,44 @@ def run_scenario(R):
 # ---------------------------------------------------------------------------
 # Map building blocks
 # ---------------------------------------------------------------------------
+BASES = ["Light map", "Dark map", "Street map", "Satellite"]
+
+
+def base_choice(container=st):
+    """Background map picker shown above every map (remembered between steps)."""
+    if "p_base" not in ss:
+        ss.p_base = "Dark map" if dark_mode() else "Light map"
+    if "w_base" not in ss:
+        ss.w_base = ss.p_base
+    v = container.radio("Background map", BASES, horizontal=True, key="w_base", label_visibility="collapsed")
+    ss.p_base = v
+    return v
+
+
+def add_base(m):
+    base = ss.get("p_base", "Light map")
+    if base == "Light map":
+        folium.TileLayer("Esri.WorldGrayCanvas", name="Light map").add_to(m)
+    elif base == "Dark map":
+        folium.TileLayer(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+            attr="Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ", name="Dark map", max_zoom=16).add_to(m)
+    elif base == "Satellite":
+        folium.TileLayer("Esri.WorldImagery", name="Satellite").add_to(m)
+    else:
+        folium.TileLayer("OpenStreetMap", name="Street map").add_to(m)
+    Fullscreen(position="topleft").add_to(m)
+    MousePosition(position="bottomleft", separator=" N,  ", num_digits=4, prefix="",
+                  lat_formatter="function(n){return L.Util.formatNum(n,4)}",
+                  lng_formatter="function(n){return L.Util.formatNum(n,4) + ' E'}").add_to(m)
+
+
 def base_map(hillshade=True):
     b = ss.img_bounds
+    base_choice()
     m = folium.Map(location=[(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2], zoom_start=11,
                    control_scale=True, tiles=None, zoom_snap=0.25, zoom_delta=0.5)
-    folium.TileLayer(
-        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
-        attr="Esri World Light Gray Canvas", name="Light map").add_to(m)
-    folium.TileLayer("OpenStreetMap", name="Street map", show=False).add_to(m)
-    folium.TileLayer(
-        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        attr="Esri World Imagery", name="Satellite", show=False).add_to(m)
+    add_base(m)
     if hillshade:
         folium.raster_layers.ImageOverlay(ss.hs_rgba, bounds=b, name="Hillshade", zindex=1).add_to(m)
     m.fit_bounds(ss.basin_bounds, padding=(12, 12))
@@ -471,11 +571,10 @@ def show_map(m, key, height=600, click=False, extra_fg=None):
 def style_fig(fig, title, xt, yt, height=360, legend=True):
     fig.update_layout(
         height=height, margin=dict(l=10, r=20, t=44, b=40),
-        title=dict(text=title, font=dict(size=15, color=TEXT)),
-        xaxis=dict(title=xt, gridcolor="#eeeeee", zeroline=False, color=TEXT_2),
-        yaxis=dict(title=yt, gridcolor="#eeeeee", zeroline=False, color=TEXT_2),
-        plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", showlegend=legend,
-        legend=dict(orientation="h", y=-0.22, font=dict(color=TEXT_2)), hovermode="x unified",
+        title=dict(text=title, font=dict(size=15)),
+        xaxis=dict(title=xt, zeroline=False),
+        yaxis=dict(title=yt, zeroline=False),
+        showlegend=legend, legend=dict(orientation="h", y=-0.22), hovermode="x unified",
     )
     return fig
 
@@ -492,7 +591,7 @@ def load_dem():
             z = np.where(z == ds.nodata, np.nan, z)
             return z, np.isfinite(z), ds.transform, ds.crs.to_string(), ds.crs.to_epsg(), None, notes
     boundary = None
-    if mode == "Upload a catchment boundary":
+    if mode == "Draw or upload a catchment boundary":
         if ss.get("boundary_bytes") is None:
             raise RuntimeError("Please upload a catchment boundary first.")
         boundary = geo_io.read_boundary(ss.boundary_name, ss.boundary_bytes)
@@ -550,6 +649,61 @@ def build_terrain(outlet_rc, snap):
     ss.maxstep = 2
 
 
+def pick_map(mode):
+    """Map for choosing the catchment, with the same tools as IMD Data Puller:
+    📍 place the outlet, ⬠ or ▭ draw a boundary, 🔍 search a place."""
+    ss.setdefault("map_version", 0)
+    base_choice()
+    st.markdown("<div class='hint'>Use the tools on the map's left edge: 📍 place the outlet on the river, "
+                "or ⬠ / ▭ draw your catchment's outline. Search a place with 🔍 (top right). "
+                "The dashed square is the area of DEM that will be downloaded.</div>", unsafe_allow_html=True)
+    lat, lon = float(P("lat")), float(P("lon"))
+    m = folium.Map(location=[lat, lon], zoom_start=11, tiles=None, control_scale=True)
+    add_base(m)
+    boundary = None
+    if mode == "Draw or upload a catchment boundary" and ss.get("boundary_bytes"):
+        try:
+            boundary = geo_io.read_boundary(ss.boundary_name, ss.boundary_bytes)
+            folium.GeoJson(boundary, name="Catchment boundary", tooltip="Your catchment boundary",
+                           style_function=lambda f: dict(color="#eb6834", weight=2.4, fillOpacity=0.06)).add_to(m)
+            b = boundary.total_bounds
+            m.fit_bounds([[b[1], b[0]], [b[3], b[2]]], padding=(20, 20))
+        except Exception as e:
+            st.error(f"Could not read the boundary: {e}")
+    if mode == "Place an outlet point":
+        folium.CircleMarker([lat, lon], radius=8, color="#ffffff", weight=3, fill=True, fill_color="#eb6834",
+                            fill_opacity=1, tooltip=f"Outlet: {lat:.5f} N, {lon:.5f} E").add_to(m)
+        if P("dem_mode").startswith("Download"):
+            epsg = geo_io.utm_epsg(lon, lat)
+            b = geo_io.utm_to_ll_bounds(geo_io.bounds_around(lon, lat, P("half_km"), epsg), epsg, 0)
+            folium.Rectangle([[b[1], b[0]], [b[3], b[2]]], color="#8a8f98", weight=1.5, fill=False,
+                             dash_array="6,4", tooltip="DEM search area").add_to(m)
+    Draw(position="topleft",
+         draw_options={"marker": True, "rectangle": True, "polygon": {"allowIntersection": False},
+                       "polyline": False, "circle": False, "circlemarker": False},
+         edit_options={"edit": False, "remove": False}).add_to(m)
+    Geocoder(position="topright", collapsed=True, add_marker=False).add_to(m)
+    out = st_folium(m, key=f"pick_{ss.map_version}", height=560, use_container_width=True,
+                    returned_objects=["last_active_drawing"])
+    drawing = (out or {}).get("last_active_drawing")
+    if drawing and drawing.get("geometry"):
+        sig = json.dumps(drawing["geometry"], sort_keys=True)
+        if sig != ss.get("seen_drawing"):
+            ss.seen_drawing = sig
+            geom = shape(drawing["geometry"])
+            if geom.geom_type == "Point":
+                ss["pending_click"] = (round(geom.y, 5), round(geom.x, 5))
+                ss["pending_mode"] = "Place an outlet point"
+            else:
+                fc = {"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "properties": {"name": "Drawn catchment"}, "geometry": drawing["geometry"]}]}
+                ss.boundary_bytes = json.dumps(fc).encode()
+                ss.boundary_name = "Drawn on the map.geojson"
+                ss["pending_mode"] = "Draw or upload a catchment boundary"
+            ss.map_version += 1
+            st.rerun()
+
+
 def step1():
     st.subheader("Step 1. Choose your catchment")
     st.markdown('<p class="step-lead">Tell the app where the catchment is and which elevation data (DEM) to use.</p>',
@@ -562,19 +716,21 @@ def step1():
     left, right = st.columns([1, 1.8], gap="large")
     with left:
         mode = sel("How do you want to define the catchment?", "mode",
-                   ["Click an outlet on the map", "Upload a catchment boundary", "Try the sample DEM"],
+                   ["Place an outlet point", "Draw or upload a catchment boundary", "Try the sample DEM"],
                    DEFAULTS["mode"], radio=True)
-        if mode == "Click an outlet on the map":
+        if mode == "Place an outlet point":
             c1, c2 = st.columns(2)
             num("Outlet latitude", "lat", -90.0, 90.0, DEFAULTS["lat"], 0.001, "%.5f", container=c1)
             num("Outlet longitude", "lon", -180.0, 180.0, DEFAULTS["lon"], 0.001, "%.5f", container=c2)
             sld("Snap outlet to the biggest stream within (m)", "snap", 0, 1000, DEFAULTS["snap"], 50,
-                help="A clicked point is rarely exactly on the DEM stream, so the outlet moves to the cell with the "
+                help="A placed point is rarely exactly on the DEM stream, so the outlet moves to the cell with the "
                      "largest upstream area within this distance.")
-        elif mode == "Upload a catchment boundary":
+        elif mode == "Draw or upload a catchment boundary":
+            st.caption("Draw the outline on the map with ⬠ or ▭, or upload a file:")
             f = st.file_uploader("Catchment boundary (zipped shapefile, GeoJSON, GeoPackage or KML)",
                                  type=["zip", "geojson", "json", "gpkg", "kml"])
-            if f is not None:
+            if f is not None and ss.get("boundary_upload_id") != f.file_id:
+                ss.boundary_upload_id = f.file_id
                 ss.boundary_bytes, ss.boundary_name = f.getvalue(), f.name
             if ss.get("boundary_name"):
                 st.caption(f"Using: {ss.boundary_name}")
@@ -587,50 +743,21 @@ def step1():
                 f = st.file_uploader("DEM GeoTIFF", type=["tif", "tiff"])
                 if f is not None:
                     ss.dem_bytes = f.getvalue()
-            elif mode == "Click an outlet on the map":
+            elif mode == "Place an outlet point":
                 sld("Search area around the outlet (km each way)", "half_km", 5, 80, DEFAULTS["half_km"], 5,
                     help="The DEM is downloaded for a square around the outlet. If the catchment touches the edge, make this bigger.")
             sel("Processing resolution", "resolution", ["Automatic", "30", "60", "90"], DEFAULTS["resolution"],
                 help="Automatic uses 30 m cells when the area is small enough and coarser cells for big areas.")
     with right:
-        if mode == "Click an outlet on the map":
-            st.caption("Click on the river where you want the outlet. The grey square is the DEM search area.")
-            m = folium.Map(location=[P("lat"), P("lon")], zoom_start=11, control_scale=True, tiles=None)
-            folium.TileLayer("OpenStreetMap", name="Street map").add_to(m)
-            folium.TileLayer(
-                tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-                attr="Esri World Imagery", name="Satellite", show=False).add_to(m)
-            folium.CircleMarker([P("lat"), P("lon")], radius=8, color="#ffffff", weight=3, fill=True,
-                                fill_color=TEXT, fill_opacity=1, tooltip="Outlet").add_to(m)
-            if P("dem_mode").startswith("Download"):
-                epsg = geo_io.utm_epsg(P("lon"), P("lat"))
-                b = geo_io.utm_to_ll_bounds(geo_io.bounds_around(P("lon"), P("lat"), P("half_km"), epsg), epsg, 0)
-                folium.Rectangle([[b[1], b[0]], [b[3], b[2]]], color=TEXT_2, weight=1.5, fill=False,
-                                 dash_array="6,4", tooltip="DEM search area").add_to(m)
-            folium.LayerControl().add_to(m)
-            out = st_folium(m, height=540, use_container_width=True, returned_objects=["last_clicked"], key="pick")
-            if out and out.get("last_clicked"):
-                la, lo = out["last_clicked"]["lat"], out["last_clicked"]["lng"]
-                if abs(la - P("lat")) > 1e-6 or abs(lo - P("lon")) > 1e-6:
-                    ss["pending_click"] = (round(la, 5), round(lo, 5))
-                    st.rerun()
-        elif mode == "Upload a catchment boundary" and ss.get("boundary_bytes"):
-            try:
-                g = geo_io.read_boundary(ss.boundary_name, ss.boundary_bytes)
-                b = g.total_bounds
-                m = folium.Map(tiles="OpenStreetMap", control_scale=True)
-                folium.GeoJson(g, style_function=lambda f: dict(color=SUBLINE, weight=2, fillOpacity=0.05)).add_to(m)
-                m.fit_bounds([[b[1], b[0]], [b[3], b[2]]])
-                st_folium(m, height=540, use_container_width=True, returned_objects=[], key="bpreview")
-            except Exception as e:
-                st.error(f"Could not read the boundary: {e}")
-        else:
+        if mode == "Try the sample DEM":
             st.markdown("#### What you will get")
             st.markdown("1. Catchment, streams and subbasins\n2. A flow speed for every cell\n"
                         "3. Travel time to the outlet from every point, with isochrones\n"
                         "4. Tc from 8 methods, for the basin and each subbasin\n"
                         "5. HEC-HMS parameters\n6. Time–area curve, unit hydrograph and design peak flow\n"
                         "7. What-if land use changes and a sensitivity check\n8. Excel, GeoTIFF, shapefiles and maps")
+        else:
+            pick_map(mode)
 
     def do_next():
         try:
@@ -638,7 +765,7 @@ def step1():
                 z, valid, tr, crs, epsg, outlet_rc, notes = load_dem()
                 ss.z, ss.valid, ss.tr, ss.crs, ss.epsg, ss.notes = z, valid, tr, crs, epsg, notes
                 ss.outlet_rc0 = outlet_rc
-                build_terrain(outlet_rc, P("snap") if P("mode") == "Click an outlet on the map" else 0)
+                build_terrain(outlet_rc, P("snap") if P("mode") == "Place an outlet point" else 0)
             return True
         except Exception as e:
             st.error(f"Could not build the terrain: {e}")
@@ -664,7 +791,7 @@ def step2():
             "5. The **longest flow path** (magenta) is the longest route water can take to the outlet.")
     for n_ in ss.get("notes", []):
         st.warning(n_)
-    if T["edge_touch"] and P("mode") == "Click an outlet on the map":
+    if T["edge_touch"] and P("mode") == "Place an outlet point":
         st.warning("The catchment touches the edge of the DEM, so part of it may be cut off. "
                    "Go back to step 1 and make the search area bigger.")
     z_in = T["z"][T["inside"]]
@@ -842,7 +969,7 @@ def step4():
                 marker=dict(color=SERIES_1_LIGHT, cornerradius=4), hovertemplate="%{y}: %{x:.2f} h<extra></extra>")
     style_fig(fig, "", "Tc (hours)", "", height=360)
     fig.update_layout(barmode="overlay", bargap=0.35, hovermode="closest",
-                      yaxis=dict(categoryorder="array", categoryarray=list(order["Method"]), color=TEXT))
+                      yaxis=dict(categoryorder="array", categoryarray=list(order["Method"])))
     st.plotly_chart(fig, width="stretch")
     st.dataframe(bt, hide_index=True, width="stretch")
     nav_buttons("Go to subbasins  →")
@@ -1144,7 +1271,7 @@ def step7():
                     marker=dict(color=SERIES_2, cornerradius=4), hovertemplate="%{y}: %{x:+.1f} percent<extra></extra>")
         style_fig(fig, f"Change in Tc from {base:.2f} h when one setting changes", "Change in Tc (percent)", "", 340)
         fig.update_layout(barmode="overlay", bargap=0.35, hovermode="closest")
-        fig.add_vline(x=0, line_color=TEXT_2, line_width=1)
+        fig.add_vline(x=0, line_color="#8c8c8c", line_width=1)
         st.plotly_chart(fig, width="stretch")
         st.dataframe(df, hide_index=True, width="stretch")
     nav_buttons("Go to downloads  →")
@@ -1237,8 +1364,8 @@ def step8():
         R2, changed = run_scenario(R)
         settings = {
             "Catchment input": P("mode"), "DEM": "Sample DEM (synthetic)" if P("mode") == "Try the sample DEM" else P("dem_mode"),
-            "Cell size (m)": T["dx"], "Outlet latitude": P("lat") if P("mode") == "Click an outlet on the map" else "",
-            "Outlet longitude": P("lon") if P("mode") == "Click an outlet on the map" else "",
+            "Cell size (m)": T["dx"], "Outlet latitude": P("lat") if P("mode") == "Place an outlet point" else "",
+            "Outlet longitude": P("lon") if P("mode") == "Place an outlet point" else "",
             "Subbasin threshold (km2)": round(T["subbasin_km2"], 3), "Land cover": P("land"),
             "Overland k (m/s)": tc_core.LAND_COVER_K[P("land")], "Channel threshold (km2)": P("channel_km2"),
             "Manning n": P("channel_n"), "Hydraulic radius at 1 km2 (m)": P("depth_a"), "Hydraulic radius growth power": P("depth_b"),
