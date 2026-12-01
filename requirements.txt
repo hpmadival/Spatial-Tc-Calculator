@@ -12,3 +12,5 @@ pyproj>=3.6
 plotly>=6.0
 matplotlib>=3.9
 openpyxl>=3.1
+scipy>=1.11
+contourpy>=1.2
