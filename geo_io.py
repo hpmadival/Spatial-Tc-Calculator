@@ -161,75 +161,165 @@ def path_line(path, shape_, tr):
     return LineString(np.column_stack([x, y]))
 
 
-def stream_lines(res, tr, crs, simplify):
-    """Main streams (above the subbasin threshold) as merged line segments (cell centre to downstream centre)."""
-    ch = np.flatnonzero(res["stream"].ravel())
-    dn = res["down"][ch]
+def stream_lines(T, tr, crs, simplify):
+    """Stream network as lines, one row per stretch of equal Strahler order."""
+    net = np.flatnonzero(T["net"])
+    dn = T["down"][net]
     keep = dn >= 0
-    ch, dn = ch[keep], dn[keep]
-    if ch.size == 0:
-        return gpd.GeoDataFrame(geometry=[], crs=crs)
-    x1, y1 = cell_xy(ch, res["shape"], tr)
-    x2, y2 = cell_xy(dn, res["shape"], tr)
-    segs = [LineString([(a, b), (c, d)]) for a, b, c, d in zip(x1, y1, x2, y2)]
-    merged = linemerge(segs)
-    geoms = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
-    acc = res["acc_km2"]
+    net, dn = net[keep], dn[keep]
+    if net.size == 0:
+        return gpd.GeoDataFrame({"Stream order": []}, geometry=[], crs=crs)
+    x1, y1 = cell_xy(net, T["shape"], tr)
+    x2, y2 = cell_xy(dn, T["shape"], tr)
+    order = T["sorder"][net]
     rows = []
-    for g in geoms:
-        # upstream area at the downstream end of each line, for line width
-        xe, ye = g.coords[-1]
-        c = int((xe - tr.c) / tr.a)
-        r = int((ye - tr.f) / tr.e)
-        r = min(max(r, 0), res["shape"][0] - 1)
-        c = min(max(c, 0), res["shape"][1] - 1)
-        rows.append({"Upstream area (km2)": round(float(acc[r * res["shape"][1] + c]), 2),
-                     "geometry": g.simplify(simplify)})
+    for o in np.unique(order):
+        sel = np.flatnonzero(order == o)
+        segs = [LineString([(x1[i], y1[i]), (x2[i], y2[i])]) for i in sel]
+        merged = linemerge(segs)
+        geoms = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
+        for g in geoms:
+            rows.append({"Stream order": int(o), "geometry": g.simplify(simplify)})
     return gpd.GeoDataFrame(rows, crs=crs)
 
 
-def build_layers(res, tr, crs, table_rows):
-    dx = res["dx"]
-    simp = dx * 0.75
-    inside = res["inside"]
+def terrain_layers(T, tr, crs):
+    """Vector layers that depend only on the terrain (built once)."""
+    simp = T["dx"] * 0.75
+    shape_ = T["shape"]
+    inside = T["inside"].reshape(shape_)
     basin = polygons_from_labels(inside.astype("int32"), tr, crs, inside, simp, "Basin")
-    basin["Area (km2)"] = round(res["basin"]["area_km2"], 2)
-    basin["Tc velocity method (h)"] = round(res["basin"]["tc_velocity_h"], 2)
+    basin["Area (km2)"] = round(T["area_km2"], 2)
     basin = basin.drop(columns=["Basin"])
-
-    subs = polygons_from_labels(res["sub"], tr, crs, res["sub"] > 0, simp, "Subbasin")
-    info = {r["Subbasin"]: r for r in table_rows}
-    for col in ["Area (km2)", "Tc velocity method (h)", "Longest flow path (km)", "Drains to"]:
-        subs[col] = [info.get(int(s), {}).get(col) for s in subs["Subbasin"]]
+    sub = T["sub"].reshape(shape_)
+    subs = polygons_from_labels(sub, tr, crs, sub > 0, simp, "Subbasin")
     subs = subs.sort_values("Subbasin").reset_index(drop=True)
-
-    bw = res["band_w"]
-    iso = polygons_from_labels(res["bands"], tr, crs, res["bands"] > 0, simp, "Band")
-    iso["From (h)"] = (iso["Band"] - 1) * bw
-    iso["To (h)"] = iso["Band"] * bw
-    iso = iso.sort_values("Band").reset_index(drop=True)
+    area = {s["id"]: s["area_km2"] for s in T["subbasins"]}
+    subs["Area (km2)"] = [round(area.get(int(i), np.nan), 2) for i in subs["Subbasin"]]
+    labels = []
+    for _, r in subs.iterrows():
+        labels.append({"Subbasin": int(r["Subbasin"]), "geometry": r.geometry.representative_point()})
+    labels = gpd.GeoDataFrame(labels, crs=crs)
 
     paths = []
-    b = res["basin"]
-    g = path_line(b["path"], res["shape"], tr)
+    g = path_line(T["basin"]["path"], shape_, tr)
     if g is not None:
-        paths.append({"Name": "Whole basin", "Length (km)": round(b["length_m"] / 1000, 2), "geometry": g})
-    for s in res["subbasins"]:
-        g = path_line(s["path"], res["shape"], tr)
+        paths.append({"Name": "Whole basin", "Length (km)": round(g.length / 1000, 2), "geometry": g})
+    for s in T["subbasins"]:
+        g = path_line(s["path"], shape_, tr)
         if g is not None:
-            paths.append({"Name": f"Subbasin {s['id']}", "Length (km)": round(s["length_m"] / 1000, 2), "geometry": g})
+            paths.append({"Name": f"Subbasin {s['id']}", "Length (km)": round(g.length / 1000, 2), "geometry": g})
     paths = gpd.GeoDataFrame(paths, crs=crs)
 
     outs = []
-    for s in res["subbasins"]:
-        x, y = cell_xy(np.array([s["outlet"]]), res["shape"], tr)
-        outs.append({"Name": "Basin outlet" if s["outlet"] == b["outlet"] else f"Subbasin {s['id']} outlet",
-                     "Subbasin": s["id"], "geometry": Point(float(x[0]), float(y[0]))})
+    for s in T["subbasins"]:
+        x, y = cell_xy(np.array([s["outlet"]]), shape_, tr)
+        main = s["outlet"] == T["outlet"]
+        outs.append({"Name": "Basin outlet" if main else f"Subbasin {s['id']} outlet",
+                     "Subbasin": s["id"], "Main": main, "geometry": Point(float(x[0]), float(y[0]))})
     outs = gpd.GeoDataFrame(outs, crs=crs)
-
-    streams = stream_lines(res, tr, crs, simp)
-    return dict(basin=basin, subbasins=subs, isochrones=iso, flow_paths=paths,
+    streams = stream_lines(T, tr, crs, simp)
+    return dict(basin=basin, subbasins=subs, subbasin_labels=labels, flow_paths=paths,
                 outlets=outs, streams=streams)
+
+
+def smooth_in_mask(arr, mask, sigma=1.0):
+    """Gently smooth a grid inside a mask (used so the colour bands and the
+    isochrone lines on the map match each other)."""
+    from scipy.ndimage import gaussian_filter
+    w = mask.astype(float)
+    a = np.where(mask, np.nan_to_num(arr), 0.0)
+    with np.errstate(all="ignore"):
+        out = gaussian_filter(a, sigma) / gaussian_filter(w, sigma)
+    return np.where(mask, out, np.nan)
+
+
+def isochrone_lines(travel_h, inside, tr, crs, band_w, tmax, dx):
+    """Smooth isochrone lines (equal travel time) from the travel-time grid."""
+    import contourpy
+    from scipy.ndimage import gaussian_filter
+    ts = np.ma.masked_invalid(smooth_in_mask(travel_h, inside))
+    ny, nx = ts.shape
+    xs = tr.c + (np.arange(nx) + 0.5) * tr.a
+    ys = tr.f + (np.arange(ny) + 0.5) * tr.e
+    gen = contourpy.contour_generator(xs, ys, ts)
+    rows = []
+    lev = band_w
+    while lev < tmax - 1e-9:
+        for seg in gen.lines(lev):
+            if len(seg) >= 3:
+                g = LineString(seg).simplify(dx * 0.5)
+                if g.length > 3 * dx:
+                    rows.append({"Travel time (h)": round(float(lev), 4), "geometry": g})
+        lev += band_w
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs=crs) if rows else \
+        gpd.GeoDataFrame({"Travel time (h)": []}, geometry=[], crs=crs)
+
+
+def isochrone_bands(travel_h, inside, tr, crs, band_w, dx):
+    bands = np.where(inside, np.floor(np.nan_to_num(travel_h) / band_w).astype(np.int64) + 1, 0)
+    iso = polygons_from_labels(bands, tr, crs, bands > 0, dx * 0.75, "Band")
+    iso["From (h)"] = (iso["Band"] - 1) * band_w
+    iso["To (h)"] = iso["Band"] * band_w
+    return iso.sort_values("Band").reset_index(drop=True).drop(columns=["Band"])
+
+
+def label_points(lines, field):
+    """One label position per line (its middle), for map text labels."""
+    pts = []
+    for _, r in lines.iterrows():
+        g = r.geometry
+        if g.length <= 0:
+            continue
+        pts.append({field: r[field], "geometry": g.interpolate(0.5, normalized=True), "len": g.length})
+    if not pts:
+        return gpd.GeoDataFrame({field: []}, geometry=[], crs=lines.crs)
+    out = gpd.GeoDataFrame(pts, crs=lines.crs)
+    # keep the longest few lines per level so labels do not crowd
+    out = out.sort_values("len", ascending=False).groupby(field).head(1)
+    return out.drop(columns=["len"])
+
+
+def hillshade(z, valid, dx, az=315.0, alt=45.0):
+    zz = np.where(valid, z, np.nan)
+    zp = np.pad(zz, 1, mode="edge")
+    dzdx = (zp[1:-1, 2:] - zp[1:-1, :-2]) / (2 * dx)
+    dzdy = (zp[2:, 1:-1] - zp[:-2, 1:-1]) / (2 * dx)
+    slope = np.arctan(np.hypot(dzdx, dzdy) * 2.0)  # vertical exaggeration 2
+    aspect = np.arctan2(-dzdx, dzdy)
+    a = math.radians(360 - az + 90)
+    e = math.radians(alt)
+    hs = np.sin(e) * np.cos(slope) + np.cos(e) * np.sin(slope) * np.cos(a - aspect)
+    return np.where(valid, np.clip(hs, 0, 1), np.nan)
+
+
+def grey_image(hs, alpha=0.55):
+    g = np.nan_to_num(hs, nan=1.0)
+    rgba = np.zeros(hs.shape + (4,), dtype="uint8")
+    v = (60 + 195 * g).astype("uint8")
+    rgba[..., 0] = v
+    rgba[..., 1] = v
+    rgba[..., 2] = v
+    rgba[..., 3] = np.where(np.isfinite(hs), int(alpha * 255), 0)
+    return rgba
+
+
+def stepped_rgba(arr, edges, colours, alpha=0.78):
+    """Colour a grid with one colour per band between 'edges'."""
+    from matplotlib.colors import to_rgb
+    idx = np.clip(np.digitize(np.nan_to_num(arr, nan=-1), edges[1:-1]), 0, len(colours) - 1)
+    pal = (np.array([to_rgb(c) for c in colours]) * 255).astype("uint8")
+    rgba = np.zeros(arr.shape + (4,), dtype="uint8")
+    rgba[..., :3] = pal[idx]
+    rgba[..., 3] = np.where(np.isfinite(arr), int(alpha * 255), 0)
+    return rgba
+
+
+def ramp(colours, n):
+    """n colours sampled evenly from a list of anchor colours."""
+    from matplotlib.colors import LinearSegmentedColormap, to_hex
+    cm = LinearSegmentedColormap.from_list("r", colours)
+    return [to_hex(cm(x)) for x in np.linspace(0, 1, n)]
 
 
 # ---------------------------------------------------------------------------

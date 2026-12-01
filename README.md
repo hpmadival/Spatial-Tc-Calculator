@@ -12,15 +12,20 @@ Most tools give time of concentration (Tc) as one number. This app also gives yo
 - **HEC-HMS parameters** for each subbasin (SCS lag, Clark Tc and R)
 - downloads: Excel, GeoTIFF, GeoJSON, shapefiles and a PNG map
 
-## How to use it
+## How to use it: 8 steps, in order
 
-1. Choose how to define the catchment:
-   - **Click an outlet on the map.** The app traces everything that drains to that point.
-   - **Upload a catchment boundary** (zipped shapefile, GeoJSON, GeoPackage or KML).
-   - **Try the sample DEM** (made-up test terrain).
-2. Choose the DEM: **Copernicus 30 m** is downloaded automatically from the free public AWS bucket, or upload your own GeoTIFF.
-3. Adjust the settings if you want (land cover, Manning's n, channel and subbasin thresholds, CN, C, Kerby N).
-4. Press **Run analysis**.
+A step bar at the top shows where you are. Each step opens once the step before it is done, and **Back / Next** buttons move you along.
+
+1. **Location.** Click the outlet on the map, upload a catchment boundary, or try the sample DEM. Choose Copernicus 30 m (downloaded automatically) or upload your own DEM.
+2. **Terrain and streams.** Check the traced catchment, the streams (thicker = higher Strahler order), the subbasins and the longest flow path. Change the subbasin size if needed.
+3. **Flow speeds.** Choose land cover, channel threshold, Manning's n and channel size. See the flow speed of every cell.
+4. **Travel time and Tc.** Travel-time map with colour bands and labelled isochrones. Click any point to see its travel time and the path to the outlet. Compare Tc from 8 methods.
+5. **Subbasins and HEC-HMS.** Tc of every subbasin (map and table), SCS lag and Clark Tc and R.
+6. **Flood response.** (A) Time–area curve, (B) Clark unit hydrograph with a volume check, (C) design rainfall from an IDF formula or table, Rational Method peaks for 2 to 100 years, and a design flood hydrograph.
+7. **What if?** (A) Change a percentage of the catchment to another land cover (near streams first, near the outlet first, or scattered) and compare Tc, the time–area curve and the unit hydrograph. (B) Sensitivity check showing which setting Tc depends on most.
+8. **Downloads.** Excel (all tables), GeoTIFFs, GeoJSON and shapefiles, and PNG maps.
+
+The slow DEM work is done once in step 2. Changing settings in later steps takes about a second.
 
 ## Run it on your computer
 
@@ -44,8 +49,8 @@ The free cloud tier has about 1 GB of memory. The app automatically switches to 
 | File | What it does |
 |---|---|
 | `app.py` | The Streamlit user interface, maps, charts and downloads |
-| `tc_core.py` | Terrain engine: pit filling, D8 flow direction, flow accumulation, flow speeds, travel times, subbasins, isochrones, time–area curve |
-| `tc_formulas.py` | The empirical Tc formulas in SI units, with validity checks |
+| `tc_core.py` | Engine. Stage 1 (terrain): pit filling, D8 flow direction, accumulation, catchment, subbasins, stream order. Stage 2 (travel): flow speeds, travel times, Tc, time–area curve. Also the Clark unit hydrograph, land use scenarios and click-a-point |
+| `tc_formulas.py` | The empirical Tc formulas in SI units with validity checks, the IDF formula and table, and the Rational Method |
 | `geo_io.py` | Copernicus DEM download, reprojection to UTM, vector and raster outputs |
 | `help.md` | The plain-English explanation shown inside the app |
 | `sample_data/sample_dem.tif` | Synthetic test terrain |
@@ -62,9 +67,12 @@ The free cloud tier has about 1 GB of memory. The app automatically switches to 
 - Travel time on a simple uniform slope matches the hand calculation L ÷ V, for both overland (NRCS) and channel (Manning) flow.
 - Formula outputs were checked against hand calculations. Kirpich and the IRC SP-13 form give the same answer, as they should, because they are the same equation in different units.
 - The outlet, boundary and uploaded-DEM paths give the same catchment area for the sample terrain.
+- The Clark unit hydrograph holds 1 cm of runoff (volume check 0.999 cm).
+- Rational Method peaks match a hand calculation (25-year: i = 24.9 mm/h, Q = 315 m³/s for the sample).
+- All 8 steps were clicked through in a browser.
 
 The Copernicus download could not be tested where this was built (no internet access there), so try a real outlet first when you deploy it.
 
 ## Planned next
 
-Land cover map (ESA WorldCover) instead of one class, a "what if" land use slider, rainfall IDF and Rational Method peak flow, click-anywhere travel time, a unit hydrograph from the isochrones, and a sensitivity check for thresholds and DEM resolution.
+A land cover map (for example ESA WorldCover) instead of one land cover class for the whole catchment.

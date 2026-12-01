@@ -260,30 +260,46 @@ def horn_slope(z, dx, valid):
 
 
 # ----------------------------------------------------------------------------
-# Main analysis
+# Stream order (Strahler)
 # ----------------------------------------------------------------------------
-def analyse(
-    z,
-    valid,
-    dx,
-    outlet_rc=None,
-    snap_m=300.0,
-    channel_km2=0.5,
-    subbasin_km2=None,
-    overland_k=2.13,
-    channel_n=0.035,
-    depth_a=0.2,
-    depth_b=0.3,
-    min_slope=0.0005,
-    n_bands=10,
-    progress=None,
-):
-    """Run the whole spatial Tc analysis.
+@njit(cache=True)
+def strahler(down, stream, order_up):
+    """Strahler order for stream cells. 'order_up' lists cells from upstream to
+    downstream (ascending flow accumulation)."""
+    n = down.size
+    maxin = np.zeros(n, dtype=np.int64)
+    cnt = np.zeros(n, dtype=np.int64)
+    out = np.zeros(n, dtype=np.int64)
+    for t in range(order_up.size):
+        i = order_up[t]
+        if not stream[i]:
+            continue
+        if maxin[i] == 0:
+            o = 1
+        elif cnt[i] >= 2:
+            o = maxin[i] + 1
+        else:
+            o = maxin[i]
+        out[i] = o
+        d = down[i]
+        if d >= 0 and stream[d]:
+            if o > maxin[d]:
+                maxin[d] = o
+                cnt[d] = 1
+            elif o == maxin[d]:
+                cnt[d] += 1
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Stage 1: terrain (slow, done once)
+# ----------------------------------------------------------------------------
+def terrain(z, valid, dx, outlet_rc=None, snap_m=300.0, subbasin_km2=None, progress=None):
+    """Pit filling, flow direction, catchment, subbasins and flow paths.
 
     z, valid : 2D arrays (elevation in m, True where data exists)
     dx       : cell size in m
     outlet_rc: (row, col) near the outlet, or None to use the largest-flow cell
-    Returns a dict with grids and per-subbasin information.
     """
     def tell(msg, frac):
         if progress:
@@ -291,158 +307,259 @@ def analyse(
 
     ny, nx = z.shape
     n = ny * nx
-    z = z.astype(np.float64)
     valid = valid & np.isfinite(z)
+    z = np.where(valid, z, 0.0).astype(np.float64)
     cell_km2 = dx * dx / 1e6
 
-    tell("Filling pits in the DEM", 0.05)
-    zf = fill_depressions(np.where(valid, z, 0.0), valid)
-    tell("Finding flow directions", 0.2)
+    tell("Filling pits in the DEM", 0.1)
+    zf = fill_depressions(z, valid)
+    tell("Finding flow directions", 0.35)
     down, step = d8_flow(zf, valid, float(dx))
     vflat = valid.ravel()
-    tell("Counting upstream area", 0.3)
+    tell("Counting upstream area", 0.5)
     acc = accumulation(down, vflat)
 
-    # outlet
     if outlet_rc is None:
         outlet = int(np.argmax(np.where(vflat, acc, -1)))
     else:
         r0, c0 = outlet_rc
-        rad = max(1, int(round(snap_m / dx)))
+        rad = max(0, int(round(snap_m / dx)))
         r1, r2 = max(0, r0 - rad), min(ny, r0 + rad + 1)
         c1, c2 = max(0, c0 - rad), min(nx, c0 + rad + 1)
         win = acc.reshape(ny, nx)[r1:r2, c1:c2]
         rr, cc = np.unravel_index(np.argmax(win), win.shape)
         outlet = int((r1 + rr) * nx + (c1 + cc))
 
-    tell("Tracing the catchment", 0.4)
+    tell("Tracing the catchment", 0.6)
     down_c = down.copy()
     down_c[outlet] = -1
     inside = upstream_mask(down_c, outlet, n) & vflat
     down_c = np.where(inside & (down_c >= 0) & inside[np.maximum(down_c, 0)], down_c, -1)
     down_c[~inside] = -1
-
     area_km2 = inside.sum() * cell_km2
     acc_km2 = acc * cell_km2
-
-    # edge check: does the catchment touch the DEM edge or a no-data cell?
     ins2 = inside.reshape(ny, nx)
     edge_touch = bool(ins2[0, :].any() or ins2[-1, :].any() or ins2[:, 0].any() or ins2[:, -1].any())
 
-    # ------------------------------------------------------------------
-    tell("Working out flow speeds", 0.5)
-    channel = inside & (acc_km2 >= channel_km2)
+    tell("Measuring slopes", 0.7)
     s_terrain = np.maximum(horn_slope(z, dx, valid).ravel(), 0.001)
-    # channel slope: drop over a reach of about 1 km downstream on the filled DEM.
-    # A long reach smooths out flat spots left by pit filling (bridges, DSM trees).
-    k8 = jump_k(down_c, max(8, int(round(1000.0 / dx))))
-    length8 = sum_to_root(down_c, np.where(inside, step, 0.0))
-    reach_len = length8 - length8[k8]
-    zflat = zf.ravel()
-    s_reach = np.where(reach_len > 0, (zflat - zflat[k8]) / np.maximum(reach_len, 1e-9), min_slope)
-    s_reach = np.maximum(s_reach, min_slope)
-
-    v_over = overland_k * np.sqrt(s_terrain)
-    radius = depth_a * np.power(np.maximum(acc_km2, 1e-6), depth_b)
-    v_chan = (1.0 / channel_n) * np.power(radius, 2.0 / 3.0) * np.sqrt(s_reach)
-    vel = np.where(channel, np.clip(v_chan, 0.1, 5.0), np.clip(v_over, 0.01, 3.0))
-    vel = np.where(inside, vel, np.nan)
-
-    seg_t = np.where(inside & (down_c >= 0), step / np.where(inside, vel, 1.0), 0.0)
     seg_l = np.where(inside & (down_c >= 0), step, 0.0)
+    D = sum_to_root(down_c, seg_l)  # flow length to the outlet (m)
+    # channel slope: drop over about 1 km downstream on the filled DEM.
+    # A long reach smooths out flat spots left by pit filling (bridges, DSM trees).
+    kk = jump_k(down_c, max(8, int(round(1000.0 / dx))))
+    reach_len = D - D[kk]
+    s_reach = np.where(reach_len > 0, (zf.ravel() - zf.ravel()[kk]) / np.maximum(reach_len, 1e-9), 0.0)
 
-    tell("Adding up travel times", 0.6)
-    T = sum_to_root(down_c, seg_t)  # seconds to basin outlet
-    D = sum_to_root(down_c, seg_l)  # metres to basin outlet
-    T = np.where(inside, T, np.nan)
-    D = np.where(inside, D, np.nan)
-
-    # ------------------------------------------------------------------
-    tell("Splitting into subbasins", 0.7)
+    tell("Splitting into subbasins", 0.8)
     if subbasin_km2 is None or subbasin_km2 <= 0:
-        subbasin_km2 = max(channel_km2 * 2, area_km2 / 15.0)
+        subbasin_km2 = max(100 * cell_km2, area_km2 / 15.0)
     stream = inside & (acc_km2 >= subbasin_km2)
-    dn = down_c
-    inflow = np.bincount(dn[stream & (dn >= 0)], minlength=n)
-    is_out = stream & (dn >= 0) & stream[np.maximum(dn, 0)] & (inflow[np.maximum(dn, 0)] >= 2)
+    inflow = np.bincount(down_c[stream & (down_c >= 0)], minlength=n)
+    dnm = np.maximum(down_c, 0)
+    is_out = stream & (down_c >= 0) & stream[dnm] & (inflow[dnm] >= 2)
     is_out[outlet] = True
-    root = first_marked_downstream(dn, is_out)
+    root = first_marked_downstream(down_c, is_out)
+    # merge very small subbasins (short reaches between two close junctions)
+    # into the subbasin downstream of them
+    cnt = np.bincount(root[inside], minlength=n)
+    small = is_out & (cnt * cell_km2 < 0.2 * subbasin_km2)
+    small[outlet] = False
+    if small.any():
+        is_out &= ~small
+        root = first_marked_downstream(down_c, is_out)
     out_ids = np.flatnonzero(is_out)
-    # number subbasins from upstream to downstream (by accumulation)
     out_ids = out_ids[np.argsort(acc[out_ids])]
     sb_num = np.zeros(n, dtype=np.int64)
     sb_num[out_ids] = np.arange(1, out_ids.size + 1)
     sub = np.where(inside, sb_num[root], 0)
 
-    tell("Measuring flow paths", 0.8)
-    zflat_orig = z.ravel()
-    order = np.argsort(-acc)
-    up_len = upstream_max_length(down_c, step, order.astype(np.int64))
+    tell("Finding stream order and flow paths", 0.9)
+    order_up = np.argsort(acc, kind="stable").astype(np.int64)
+    show_km2 = max(area_km2 / 400.0, 25 * cell_km2)
+    net = inside & (acc_km2 >= show_km2)
+    sorder = strahler(down_c, net, order_up)
 
-    subbasins = []
+    zflat = z.ravel()
+    subs = []
     for o in out_ids:
         sid = int(sb_num[o])
         cells = np.flatnonzero(sub == sid)
-        t_loc = T[cells] - T[o]
         d_loc = D[cells] - D[o]
         far = cells[int(np.argmax(d_loc))]
-        slow = cells[int(np.argmax(t_loc))]
-        path = trace_path(down_c, far, o)
-        info = path_stats(path, zflat_orig, step, acc_km2, channel_km2)
-        dn_o = dn[o]
-        drains_to = int(sub[dn_o]) if dn_o >= 0 else 0
-        subbasins.append(dict(
-            id=sid,
-            outlet=int(o),
-            area_km2=cells.size * cell_km2,
-            tc_velocity_h=float(np.nanmax(t_loc)) / 3600.0,
-            path=path,
-            slow_path=trace_path(down_c, slow, o),
-            mean_elev=float(np.mean(zflat_orig[cells])),
-            outlet_elev=float(zflat_orig[o]),
-            mean_slope=float(np.mean(s_terrain[cells])),
-            drains_to=drains_to,
-            **info,
+        dn_o = down_c[o]
+        subs.append(dict(
+            id=sid, outlet=int(o), cells=cells, area_km2=cells.size * cell_km2,
+            path=trace_path(down_c, far, o),
+            mean_elev=float(zflat[cells].mean()), outlet_elev=float(zflat[o]),
+            mean_slope=float(s_terrain[cells].mean()),
+            drains_to=int(sub[dn_o]) if dn_o >= 0 else 0,
         ))
-
-    basin_path = trace_path(down_c, int(np.nanargmax(D)), outlet)
+    in_cells = np.flatnonzero(inside)
     basin = dict(
-        id=0,
-        outlet=outlet,
-        area_km2=area_km2,
-        tc_velocity_h=float(np.nanmax(T)) / 3600.0,
-        path=basin_path,
-        slow_path=trace_path(down_c, int(np.nanargmax(T)), outlet),
-        mean_elev=float(np.mean(zflat_orig[inside])),
-        outlet_elev=float(zflat_orig[outlet]),
-        mean_slope=float(np.mean(s_terrain[inside])),
-        drains_to=0,
-        **path_stats(basin_path, zflat_orig, step, acc_km2, channel_km2),
+        id=0, outlet=outlet, cells=in_cells, area_km2=area_km2,
+        path=trace_path(down_c, int(in_cells[np.argmax(D[in_cells])]), outlet),
+        mean_elev=float(zflat[in_cells].mean()), outlet_elev=float(zflat[outlet]),
+        mean_slope=float(s_terrain[in_cells].mean()), drains_to=0,
+        max_elev=float(zflat[in_cells].max()),
+    )
+    tell("Terrain ready", 1.0)
+    return dict(
+        shape=(ny, nx), dx=float(dx), cell_km2=cell_km2, z=zflat, zf=zf.ravel(),
+        down=down_c, step=step, inside=inside, acc_km2=acc_km2, outlet=outlet,
+        area_km2=area_km2, edge_touch=edge_touch, s_terrain=s_terrain, s_reach=s_reach,
+        D=D, sub=sub, subbasin_km2=subbasin_km2, stream=stream, net=net, sorder=sorder,
+        show_km2=show_km2, basin=basin, subbasins=subs,
     )
 
-    # ------------------------------------------------------------------
-    tell("Building isochrones and the time-area curve", 0.9)
-    Th = T / 3600.0
+
+# ----------------------------------------------------------------------------
+# Stage 2: flow speeds and travel times (fast, redone whenever settings change)
+# ----------------------------------------------------------------------------
+def travel(T, overland_k=2.13, channel_km2=0.5, channel_n=0.035, depth_a=0.2,
+           depth_b=0.3, min_slope=0.0005, n_bands=10):
+    """overland_k can be one number or an array with one value per cell."""
+    inside, down, step = T["inside"], T["down"], T["step"]
+    channel = inside & (T["acc_km2"] >= channel_km2)
+    s_reach = np.maximum(T["s_reach"], min_slope)
+    v_over = np.asarray(overland_k) * np.sqrt(T["s_terrain"])
+    radius = depth_a * np.power(np.maximum(T["acc_km2"], 1e-6), depth_b)
+    v_chan = (1.0 / channel_n) * np.power(radius, 2.0 / 3.0) * np.sqrt(s_reach)
+    vel = np.where(channel, np.clip(v_chan, 0.1, 5.0), np.clip(v_over, 0.01, 3.0))
+    vel = np.where(inside, vel, np.nan)
+    seg_t = np.where(inside & (down >= 0), step / np.where(inside, vel, 1.0), 0.0)
+    Ts = sum_to_root(down, seg_t)
+    Th = np.where(inside, Ts / 3600.0, np.nan)
+
+    zflat = T["z"]
+
+    def info(item):
+        o = item["outlet"]
+        cells = item["cells"]
+        t_loc = Th[cells] - Th[o]
+        slow = cells[int(np.argmax(t_loc))]
+        d = dict(item)
+        d.pop("cells")
+        d["tc_velocity_h"] = float(np.max(t_loc))
+        d["slow_path"] = trace_path(down, slow, o)
+        d.update(path_stats(item["path"], zflat, step, T["acc_km2"], channel_km2))
+        return d
+
+    basin = info(T["basin"])
+    subs = [info(s) for s in T["subbasins"]]
+
     tc = basin["tc_velocity_h"]
     band_w = nice_step(tc / n_bands)
-    bands = np.where(inside, np.floor(np.nan_to_num(Th) / band_w).astype(np.int64) + 1, 0)
-
-    tsorted = np.sort(Th[inside])
-    nsteps = 40
-    times = np.linspace(0, tc, nsteps + 1)
-    cum = np.searchsorted(tsorted, times, side="right") * cell_km2
-    time_area = dict(time_h=times, cum_km2=cum)
-
-    tell("Done", 1.0)
+    tin = Th[inside]
+    tsorted = np.sort(tin)
+    times = np.linspace(0, tc, 41)
+    cum = np.searchsorted(tsorted, times, side="right") * T["cell_km2"]
     return dict(
-        shape=(ny, nx), dx=dx,
-        inside=ins2, travel_h=Th.reshape(ny, nx), velocity=vel.reshape(ny, nx),
-        flowlen_m=D.reshape(ny, nx), sub=sub.reshape(ny, nx), bands=bands.reshape(ny, nx),
-        band_w=band_w, channel=channel.reshape(ny, nx), stream=stream.reshape(ny, nx),
-        down=down_c, acc_km2=acc_km2, basin=basin, subbasins=subbasins,
-        time_area=time_area, edge_touch=edge_touch, subbasin_km2=subbasin_km2,
-        channel_km2=channel_km2,
+        vel=vel, travel_h=Th, channel=channel, basin=basin, subbasins=subs,
+        band_w=band_w, time_area=dict(time_h=times, cum_km2=cum),
+        v_overland_mean=float(np.nanmean(vel[inside & ~channel])) if (inside & ~channel).any() else float("nan"),
+        v_channel_mean=float(np.nanmean(vel[channel])) if channel.any() else float("nan"),
+        channel_share=float(channel[inside].mean()),
     )
+
+
+def analyse(z, valid, dx, outlet_rc=None, snap_m=300.0, subbasin_km2=None, progress=None, **kw):
+    """Both stages in one call (kept for scripts and tests)."""
+    T = terrain(z, valid, dx, outlet_rc, snap_m, subbasin_km2, progress)
+    R = travel(T, **kw)
+    return T, R
+
+
+# ----------------------------------------------------------------------------
+# Extras: click-a-point, Clark unit hydrograph, scenarios
+# ----------------------------------------------------------------------------
+def point_info(T, R, idx):
+    if idx < 0 or idx >= T["inside"].size or not T["inside"][idx]:
+        return None
+    path = trace_path(T["down"], idx, T["outlet"])
+    return dict(
+        idx=int(idx), travel_h=float(R["travel_h"][idx]), dist_km=float(T["D"][idx]) / 1000.0,
+        elev=float(T["z"][idx]), drop=float(T["z"][idx] - T["z"][T["outlet"]]),
+        subbasin=int(T["sub"][idx]), path=path,
+        upstream_km2=float(T["acc_km2"][idx]),
+    )
+
+
+def clark_uh(travel_h_inside, cell_km2, R_h, D_h, steps_per_tc=40):
+    """Clark unit hydrograph for 1 cm of excess rain falling evenly over D hours.
+
+    1. Time-area histogram from the travel-time map (area reaching the outlet in each time step).
+    2. Turn each slice of area into inflow for 1 cm of rain.
+    3. Route the inflow through a linear reservoir with storage coefficient R
+       (O2 = C I + (1 - C) O1, C = dt / (R + dt / 2)).
+    4. Average over D hours to get the D-hour unit hydrograph.
+    """
+    t = travel_h_inside[np.isfinite(travel_h_inside)]
+    tc = float(t.max())
+    m = max(1, int(math.ceil(D_h / max(tc / steps_per_tc, 1e-6))))
+    dt = D_h / m
+    nb = int(math.ceil(tc / dt)) + 1
+    inc, _ = np.histogram(t, bins=np.arange(nb + 1) * dt)
+    inc = inc * cell_km2
+    I = inc * 1e6 * 0.01 / (dt * 3600.0)  # m3/s for 1 cm over each slice
+    C = dt / (R_h + 0.5 * dt)
+    out = []
+    o = 0.0
+    j = 0
+    peak = 0.0
+    while True:
+        i_now = I[j] if j < I.size else 0.0
+        o = C * i_now + (1 - C) * o
+        out.append(o)
+        peak = max(peak, o)
+        j += 1
+        if j > I.size and (o < 0.001 * peak or j > 100000):
+            break
+    O = np.array(out)
+    U = np.convolve(O, np.ones(m) / m)[: O.size + m - 1]
+    times = np.arange(U.size + 1) * dt
+    U = np.concatenate([[0.0], U])
+    area = inc.sum()
+    vol_cm = U.sum() * dt * 3600.0 / (area * 1e6) * 100.0 if area > 0 else float("nan")
+    return dict(time_h=times, q=U, dt=dt, peak=float(U.max()), tp=float(times[int(np.argmax(U))]),
+                volume_cm=vol_cm, tc=tc)
+
+
+def scenario_k(T, R, base_k, target_k, percent, pattern, seed=11):
+    """Change 'percent' of the catchment to a new land cover (new overland k).
+    pattern: 'Near streams first', 'Near the outlet first' or 'Scattered'."""
+    inside = T["inside"]
+    cells = np.flatnonzero(inside)
+    nconv = int(round(cells.size * percent / 100.0))
+    k = np.full(inside.size, float(base_k))
+    changed = np.zeros(inside.size, dtype=bool)
+    if nconv <= 0:
+        return k, changed
+    if pattern == "Near the outlet first":
+        rank = T["D"][cells]
+    elif pattern == "Scattered":
+        rank = np.random.default_rng(seed).random(cells.size)
+    else:
+        ch = R["channel"]
+        first = first_marked_downstream(T["down"], ch)
+        dist = T["D"] - T["D"][first]
+        dist = np.where(ch[first], dist, T["D"])
+        rank = dist[cells]
+    pick = cells[np.argsort(rank, kind="stable")[:nconv]]
+    k[pick] = target_k
+    changed[pick] = True
+    return k, changed
+
+
+def coarsen(z, valid, factor):
+    """Block-average a DEM by an integer factor (for the resolution check)."""
+    ny, nx = z.shape
+    ny2, nx2 = ny // factor, nx // factor
+    zz = np.where(valid, z, np.nan)[: ny2 * factor, : nx2 * factor]
+    zz = zz.reshape(ny2, factor, nx2, factor)
+    with np.errstate(all="ignore"):
+        m = np.nanmean(zz, axis=(1, 3))
+    return m, np.isfinite(m)
 
 
 def trace_path(down, start, stop):

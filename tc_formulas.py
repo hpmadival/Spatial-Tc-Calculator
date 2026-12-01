@@ -16,6 +16,8 @@ Inputs (from the longest flow path of the catchment or subbasin):
 
 import math
 
+import numpy as np
+
 MIN_SLOPE = 0.0005  # small floor so flat paths do not give infinite Tc
 
 
@@ -128,3 +130,41 @@ def clark_r(tc_h, ratio):
     observed flood hydrographs when you have them."""
     ratio = min(max(ratio, 0.05), 0.95)
     return tc_h * ratio / (1.0 - ratio)
+
+
+# ---------------------------------------------------------------------------
+# Rainfall intensity (IDF) and the Rational Method
+# ---------------------------------------------------------------------------
+def idf_formula(T_years, t_h, K, a, b, n):
+    """Intensity (mm/h) from the general IDF form i = K T^a / (t + b)^n, t in hours."""
+    return K * T_years ** a / (t_h + b) ** n
+
+
+def idf_table(table, T_years, t_h):
+    """Intensity (mm/h) from a table: first column duration (h), other columns are
+    return periods (years) holding intensity (mm/h). Log-log interpolation in
+    duration; durations outside the table are held at the end value.
+    Returns (intensity, note)."""
+    dur = table.iloc[:, 0].astype(float).values
+    col = None
+    for c in table.columns[1:]:
+        try:
+            if abs(float(str(c).split()[0]) - T_years) < 1e-9:
+                col = c
+        except ValueError:
+            pass
+    if col is None:
+        return float("nan"), f"No column for {T_years}-year return period in the table."
+    i = table[col].astype(float).values
+    order = np.argsort(dur)
+    dur, i = dur[order], i[order]
+    note = ""
+    if t_h < dur[0] or t_h > dur[-1]:
+        note = "Duration is outside the table, so the nearest table value was used."
+    v = np.exp(np.interp(math.log(t_h), np.log(dur), np.log(i)))
+    return float(v), note
+
+
+def rational_q(C, i_mm_h, area_km2):
+    """Peak flow (m3/s) = 0.278 C i A, with i in mm/h and A in km2."""
+    return 0.278 * C * i_mm_h * area_km2
