@@ -24,7 +24,7 @@ The approach (a velocity field on a DEM, summed along flow paths) follows Maidme
    - **Shallow concentrated flow**, after that until a channel:  V = k √S, with k from Table 15-3 for the NRCS surface type matched to each land cover class.
    - **Channel flow**, where the upstream area exceeds the channel start area, and in mapped water bodies:  Manning's equation V = R^(2/3) S^(1/2) / n at bankfull flow. R is taken as the bankfull mean depth, a fair approximation for wide channels (Chow, 1959). The depth along the network follows a regional curve, d = d(outlet) × (A / A outlet)^b (Dunne and Leopold, 1978). Channel slope is the drop over about 1 km downstream on the filled DEM.
 5. **Travel time.** Time to cross a cell = flow length ÷ speed. Summed along the flow path to the outlet, this gives each cell's travel time. **Tc = the largest travel time.** Each subbasin's Tc is the largest travel time to its own outlet.
-6. **Isochrones** are lines of equal travel time. The **time–area curve** is the share of the catchment that reaches the outlet within each time.
+6. **Isochrones** are lines of equal travel time, drawn from the travel time grid. Their spacing is only a display choice (automatic: about 8 lines) and does not change Tc. For display, bands and lines are lightly smoothed (a Gaussian filter of 1.5 cells inside the catchment) and loops shorter than 12 cells are dropped; Tc and all downloaded grids use the unsmoothed values. The **time–area curve** is the share of the catchment that reaches the outlet within each time (the basis of the time–area method; Maidment et al., 1996).
 
 ### Getting your inputs
 

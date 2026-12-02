@@ -21,9 +21,6 @@ from datetime import datetime
 
 import folium
 import geopandas as gpd
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -36,6 +33,7 @@ from folium.plugins import Fullscreen, MousePosition
 from rasterio import features
 from streamlit_folium import st_folium
 
+import figures
 import geo_io
 import landcover
 import tc_core
@@ -129,12 +127,12 @@ def num(label, name, lo, hi, default, step, fmt=None, help=None, container=st, p
     return _keep(name, v)
 
 
-def sel(label, name, options, default, help=None, container=st, radio=False, horizontal=False):
+def sel(label, name, options, default, help=None, container=st, radio=False, horizontal=False, fmt=str):
     key = _seed(name, default, options)
     if radio:
-        v = container.radio(label, options, help=help, key=key, horizontal=horizontal)
+        v = container.radio(label, options, help=help, key=key, horizontal=horizontal, format_func=fmt)
     else:
-        v = container.selectbox(label, options, help=help, key=key)
+        v = container.selectbox(label, options, help=help, key=key, format_func=fmt)
     return _keep(name, v)
 
 
@@ -142,7 +140,7 @@ DEFAULTS = dict(
     src=SRC_UPLOAD, dem_mode=DEM_UPLOAD, own_outlet=False, lat=None, lon=None, snap=300,
     resolution="Automatic", subbasin_km2=0.0,
     lc_source=LC_UPLOAD, single_type="Short-grass pasture",
-    p2_mm=None, channel_km2=0.5, channel_n=0.040, depth_out=None, depth_exp=0.30, min_slope=0.0005, n_bands=10,
+    p2_mm=None, channel_km2=0.5, channel_n=0.040, depth_out=None, depth_exp=0.30, min_slope=0.0005, iso_step="Automatic", view="Travel time",
 )
 for k_, v_ in DEFAULTS.items():
     P(k_, v_)
@@ -381,8 +379,8 @@ def vel_edges(R):
     return [round(x, 3) for x in [lo_r] + inner + [hi_r]]
 
 
-def tt_edges(R):
-    bw = R["band_w"]
+def tt_edges(R, bw=None):
+    bw = bw or iso_step(R)
     n = int(np.ceil(R["basin"]["tc_velocity_h"] / bw - 1e-9))
     return [round(i * bw, 6) for i in range(n + 1)]
 
@@ -482,6 +480,8 @@ def build(say, prog):
     hs = geo_io.hillshade(z, valid, float(tr.a))
     hs_img, ss.img_bounds = geo_io.to_wgs84_image(hs, tr, crs)
     ss.hs_rgba = geo_io.grey_image(hs_img)
+    ins_img, _ = geo_io.to_wgs84_image(np.where(T["inside"].reshape(z.shape), 1.0, np.nan), tr, crs)
+    ss.hs_rgba[..., 3] = np.where(np.isfinite(ins_img), ss.hs_rgba[..., 3], (ss.hs_rgba[..., 3] * 0.35).astype("uint8"))
     ins = T["inside"]
     checks.update(
         cell_m=float(tr.a), area_km2=T["area_km2"], natural_share=T["natural_share"],
@@ -1057,12 +1057,11 @@ def step2():
 
     st.markdown("##### d. Where channels start")
     start_guide()
-    c = st.columns(3)
+    c = st.columns(2)
     num("Channels start at an upstream area of (km²)", "channel_km2", 0.01, 100.0, 0.5, 0.05, container=c[0],
         help="Check against the satellite image or toposheet: the drawn streams should match real channels.")
     num("Minimum slope (m/m)", "min_slope", 0.00001, 0.01, 0.0005, 0.0001, "%.5f", container=c[1],
         help="A numerical floor: a zero slope would give an infinite travel time. Tested in the sensitivity check.")
-    num("Number of isochrone intervals", "n_bands", 4, 20, 10, 1, container=c[2])
     if ss.get("start_checked") is None:
         st.caption("After computing the results, open the travel time map, switch the background to **Satellite**, "
                    "and check that the blue streams start where real channels start. If not, come back and change "
@@ -1082,7 +1081,7 @@ def travel_kwargs(shift=0, **over):
     kw = dict(overland_k=k, sheet_n=n, water=water, p2_mm=float(P("p2_mm")),
               channel_km2=float(P("channel_km2")), channel_n=float(P("channel_n")),
               depth_out_m=float(P("depth_out")), depth_exp=float(P("depth_exp")),
-              min_slope=float(P("min_slope")), n_bands=int(P("n_bands")))
+              min_slope=float(P("min_slope")))
     kw.update(over)
     return kw
 
@@ -1090,7 +1089,7 @@ def travel_kwargs(shift=0, **over):
 def settings_key():
     lt = ss.lc_table.to_json() if ss.get("lc_table") is not None and P("lc_source") != LC_ONE else P("single_type")
     return (P("lc_source"), lt, P("p2_mm"), P("channel_km2"), P("channel_n"), P("depth_out"), P("depth_exp"),
-            P("min_slope"), P("n_bands"), id(ss.T))
+            P("min_slope"), id(ss.T))
 
 
 def get_R():
@@ -1100,13 +1099,50 @@ def get_R():
         shp = ss.T["shape"]
         th = R["travel_h"].reshape(shp)
         ins = ss.T["inside"].reshape(shp)
-        iso = geo_io.isochrone_lines(th, ins, ss.tr, ss.crs, R["band_w"], R["basin"]["tc_velocity_h"], ss.T["dx"])
         tt_img, _ = geo_io.to_wgs84_image(geo_io.smooth_in_mask(th, ins, 1.5), ss.tr, ss.crs)
         v_img, _ = geo_io.to_wgs84_image(R["vel"].reshape(shp), ss.tr, ss.crs)
+        sub_tc = np.zeros(int(ss.T["sub"].max()) + 1)
+        for s_ in R["subbasins"]:
+            sub_tc[s_["id"]] = s_["tc_velocity_h"]
+        sub_grid = np.where(ss.T["sub"] > 0, sub_tc[ss.T["sub"]], np.nan).reshape(shp)
+        sub_img, _ = geo_io.to_wgs84_image(sub_grid, ss.tr, ss.crs)
         ss.R, ss.R_key = R, key
-        ss.R_extra = dict(iso=iso, iso_labels=geo_io.label_points(iso, "Travel time (h)"), tt_img=tt_img, v_img=v_img)
+        ss.R_extra = dict(tt_img=tt_img, v_img=v_img, sub_img=sub_img, iso={})
         ss.pop("sens", None)
     return ss.R
+
+
+# Isochrone spacing: a display choice, not part of the method
+ISO_STEPS = [5 / 60, 10 / 60, 15 / 60, 20 / 60, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 12, 24, 48]
+
+
+def iso_choices(tc):
+    """Spacings giving between 3 and 20 isochrones, and the automatic one (about 8)."""
+    ok = [s_ for s_ in ISO_STEPS if 3 <= tc / s_ <= 20] or [tc_core.nice_step(tc / 8)]
+    auto = min(ok, key=lambda s_: abs(tc / s_ - 8))
+    return ok, auto
+
+
+def iso_step(R):
+    tc = R["basin"]["tc_velocity_h"]
+    ok, auto = iso_choices(tc)
+    v = P("iso_step")
+    return auto if v == "Automatic" or v not in ok else v
+
+
+def iso_layers(R, step):
+    """Isochrone lines and labels for one spacing (cached per spacing)."""
+    cache = ss.R_extra["iso"]
+    if step not in cache:
+        shp = ss.T["shape"]
+        lines = geo_io.isochrone_lines(R["travel_h"].reshape(shp), ss.T["inside"].reshape(shp), ss.tr, ss.crs,
+                                       step, R["basin"]["tc_velocity_h"], ss.T["dx"])
+        cache[step] = (lines, geo_io.label_points(lines, "Travel time (h)"))
+    return cache[step]
+
+
+def label_every(R, step):
+    return 2 if R["basin"]["tc_velocity_h"] / step > 9 else 1
 
 
 def basin_table(R):
@@ -1211,6 +1247,188 @@ def warnings_panel(R):
                    "DEM and is left out of the results (see step 1).")
 
 
+VIEWS = ["Travel time", "Flow speed", "Subbasins", "Formula check", "Sensitivity", "Downloads", "Method"]
+
+
+def add_isochrones(m, R, step):
+    lines, labels = iso_layers(R, step)
+    if not len(lines):
+        return
+    every = label_every(R, step)
+    major = lambda lv: int(round(lv / step)) % every == 0
+    fg = folium.FeatureGroup(name="Isochrones")
+    g = lines.to_crs(4326)
+    g["major"] = [major(v) for v in g["Travel time (h)"]]
+    g["Label"] = [fmt_h(v) for v in g["Travel time (h)"]]
+    folium.GeoJson(g, interactive=False, style_function=lambda f: dict(
+        color="#ffffff", weight=4.2 if f["properties"]["major"] else 3.0, opacity=0.85)).add_to(fg)
+    folium.GeoJson(g, style_function=lambda f: dict(
+        color=ISOLINE, weight=1.9 if f["properties"]["major"] else 0.9, opacity=1 if f["properties"]["major"] else 0.8),
+        highlight_function=lambda f: dict(weight=3.5, color="#000000"),
+        tooltip=folium.GeoJsonTooltip(["Label"], aliases=["Isochrone"])).add_to(fg)
+    for _, r in labels.to_crs(4326).iterrows():
+        lv = r["Travel time (h)"]
+        if not major(lv):
+            continue
+        ang = -float(r.get("Angle", 0) or 0)
+        folium.Marker([r.geometry.y, r.geometry.x], icon=folium.DivIcon(
+            html=f'<div style="transform:translate(-50%,-50%) rotate({ang:.0f}deg);width:max-content">'
+                 f'<span style="{PILL}">{fmt_h(lv)}</span></div>', icon_size=(0, 0), icon_anchor=(0, 0))).add_to(fg)
+    fg.add_to(m)
+
+
+def view_travel_time(R):
+    T, b = ss.T, R["basin"]
+    ok, auto = iso_choices(b["tc_velocity_h"])
+    c1, c2 = st.columns([1, 2.2])
+    opts = ["Automatic"] + ok
+    sel("Isochrone spacing", "iso_step", opts, "Automatic", container=c1,
+        fmt=lambda v: f"Automatic ({fmt_h(auto)})" if v == "Automatic" else fmt_h(v),
+        help="How far apart in time the isochrones (lines of equal travel time) are drawn. A display choice only: "
+             "it does not change Tc. Automatic gives about 8 lines.")
+    step = iso_step(R)
+    every = label_every(R, step)
+    lab = (f"Thick, labelled lines every {fmt_h(step * every)}." if every > 1 else "Every line is labelled.")
+    c2.markdown(f"<div class='hint' style='padding-top:2.1rem'>Isochrones every <b>{fmt_h(step)}</b>. Each colour band "
+                f"is the area whose water reaches the outlet within that time step. {lab}</div>", unsafe_allow_html=True)
+    edges = tt_edges(R, step)
+    cols_ = geo_io.ramp(TT_ANCHORS, len(edges) - 1)
+    m = base_map()
+    add_image(m, geo_io.stepped_rgba(ss.R_extra["tt_img"], edges, cols_, 0.8), "Travel time to outlet")
+    add_isochrones(m, R, step)
+    add_boundary(m)
+    add_streams(m)
+    add_line(m, b["slow_path"], "Slowest flow path (sets Tc)", PATH)
+    add_outlet(m)
+    StepColormap(cols_, index=edges, vmin=0, vmax=edges[-1], caption="Travel time to the outlet (hours)").add_to(m)
+    m.get_root().html.add_child(legend_box([
+        ("Isochrone", LINE(ISOLINE, False, 2)), ("Stream", LINE(STREAM)), ("Slowest flow path (sets Tc)", LINE(PATH)),
+        ("Your boundary", LINE(BOUNDARY, True)), ("Outlet", DOT(TEXT))]))
+    show_map(m, f"tt_{step}", 640)
+    st.caption("Light colours reach the outlet first, dark blue last. Bands and lines are lightly smoothed for display "
+               "(1.5 cells); Tc and all downloads use the unsmoothed values. Layers can be switched on and off at the "
+               "top right of the map.")
+    ta = R["time_area"]
+    fig = go.Figure()
+    fig.add_scatter(x=ta["time_h"], y=ta["cum_km2"] / T["area_km2"] * 100, mode="lines",
+                    line=dict(color=SERIES_1, width=2), fill="tozeroy", fillcolor="rgba(37,125,224,0.10)",
+                    name="Area reaching the outlet", hovertemplate="%{x:.2f} h: %{y:.1f} %<extra></extra>")
+    style_fig(fig, "Time–area curve: share of the catchment reaching the outlet within a given time",
+              "Travel time (hours)", "Area (percent)", 320, False)
+    fig.update_yaxes(range=[0, 101])
+    fig.update_xaxes(range=[0, b["tc_velocity_h"] * 1.02])
+    st.plotly_chart(fig, width="stretch")
+
+
+def view_speed(R):
+    T = ss.T
+    edges = vel_edges(R)
+    cols_ = geo_io.ramp(VEL_ANCHORS, len(edges) - 1)
+    m = base_map()
+    add_image(m, geo_io.stepped_rgba(ss.R_extra["v_img"], edges, cols_, 0.82), "Flow speed")
+    add_boundary(m)
+    add_streams(m, show=False)
+    add_outlet(m)
+    StepColormap(cols_, index=edges, vmin=edges[0], vmax=edges[-1], caption="Flow speed (m/s)").add_to(m)
+    m.get_root().html.add_child(legend_box([("Your boundary", LINE(BOUNDARY, True)), ("Outlet", DOT(TEXT))]))
+    show_map(m, "vel", 620)
+    v = R["vel"][T["inside"]]
+    ch = R["channel"][T["inside"]]
+    q = lambda a: np.round(np.quantile(a, [0.05, 0.5, 0.95]), 3) if a.size else [np.nan] * 3
+    st.dataframe(pd.DataFrame({
+        "Flow type": ["Overland (sheet and shallow concentrated)", "Channel"],
+        "Share of catchment (percent)": [round((1 - ch.mean()) * 100, 1), round(ch.mean() * 100, 1)],
+        "Speed, 5th percentile (m/s)": [q(v[~ch])[0], q(v[ch])[0]],
+        "Speed, median (m/s)": [q(v[~ch])[1], q(v[ch])[1]],
+        "Speed, 95th percentile (m/s)": [q(v[~ch])[2], q(v[ch])[2]],
+    }), hide_index=True, width="stretch")
+    st.caption("Speeds are shown as computed; none are capped. Overland speed is k √S (NEH 630 Table 15-3); channel "
+               "speed is Manning's equation at bankfull. The median sheet flow time on ridge cells is "
+               f"{R['sheet_h_median'] * 60:.1f} min.")
+
+
+def view_subbasins(R):
+    sdf = subbasin_table(R)
+    tmax = max(sdf["Tc, velocity method (h)"].max(), 1e-6)
+    step = tc_core.nice_step(tmax / 7)
+    edges = [round(i * step, 6) for i in range(int(np.ceil(tmax / step - 1e-9)) + 1)]
+    cols_ = geo_io.ramp(TT_ANCHORS, max(len(edges) - 1, 1))
+    m = base_map()
+    add_image(m, geo_io.stepped_rgba(ss.R_extra["sub_img"], edges, cols_, 0.75), "Subbasin Tc")
+    subs = ss.TL["subbasins"][["Subbasin", "geometry"]].to_crs(4326).merge(sdf, on="Subbasin", how="left")
+    fg = folium.FeatureGroup(name="Subbasins")
+    folium.GeoJson(subs, style_function=lambda f: dict(color=SUBLINE, weight=1.8, fillOpacity=0.0),
+                   highlight_function=lambda f: dict(weight=3.5, fillColor="#ffffff", fillOpacity=0.25),
+                   tooltip=folium.GeoJsonTooltip(
+                       ["Subbasin", "Area (km2)", "Tc, velocity method (h)", "Drains to"],
+                       aliases=["Subbasin", "Area (km²)", "Tc (h)", "Drains to"])).add_to(fg)
+    tcs = dict(zip(sdf["Subbasin"], sdf["Tc, velocity method (h)"]))
+    for _, r in ss.TL["subbasin_labels"].to_crs(4326).iterrows():
+        sid = int(r["Subbasin"])
+        folium.Marker([r.geometry.y, r.geometry.x], icon=folium.DivIcon(
+            html=f'<div style="transform:translate(-50%,-50%);width:max-content"><span style="{BADGE}">{sid}'
+                 f'<span style="font-weight:500"> · {tcs.get(sid, 0):.2f} h</span></span></div>',
+            icon_size=(0, 0), icon_anchor=(0, 0))).add_to(fg)
+    fg.add_to(m)
+    add_boundary(m)
+    add_streams(m)
+    add_outlet(m)
+    StepColormap(cols_, index=edges, vmin=0, vmax=edges[-1], caption="Subbasin Tc (hours)").add_to(m)
+    show_map(m, "subs", 620)
+    st.caption("Each subbasin is coloured by its own Tc: the largest travel time to its own outlet, where it joins the "
+               "next subbasin. Labels: subbasin number · Tc. Hover over a subbasin for details.")
+    st.dataframe(sdf, hide_index=True, width="stretch")
+
+
+def view_formulas(R):
+    bt = basin_table(R)
+    st.markdown("The empirical formulas use only the longest flow path (length, drop, slope) and the area. Each was "
+                "fitted on a particular kind of catchment, so they disagree, often by a factor of several (Grimaldi et "
+                "al., 2012). They are a cross-check, not alternatives to the map.")
+    order = bt.sort_values("Tc (hours)")
+    mine = order["Method"].str.startswith("Velocity")
+    ok = (order["Range check"] == "Within tested range") & ~mine
+    out = ~ok & ~mine
+    fig = go.Figure()
+    for msk, name, col in ((mine, "This map (velocity method)", "#0b3d91"), (ok, "Formula, within its tested range",
+                                                                               SERIES_1),
+                           (out, "Formula, outside its tested range or no range published", SERIES_1_LIGHT)):
+        fig.add_bar(y=order["Method"][msk], x=order["Tc (hours)"][msk], orientation="h", name=name,
+                    marker=dict(color=col, cornerradius=4), text=[f"{v:.2f} h" for v in order["Tc (hours)"][msk]],
+                    textposition="outside", hovertemplate="%{y}: %{x:.2f} h<extra></extra>")
+    style_fig(fig, "Tc of the whole catchment", "Tc (hours)", "", 340)
+    fig.update_layout(barmode="overlay", bargap=0.35,
+                      yaxis=dict(categoryorder="array", categoryarray=list(order["Method"])))
+    fig.update_xaxes(range=[0, order["Tc (hours)"].max() * 1.18])
+    st.plotly_chart(fig, width="stretch")
+    st.dataframe(bt, hide_index=True, width="stretch")
+
+
+def view_sensitivity(R):
+    st.markdown("Each setting is changed on its own across a range taken from the literature (or, for your own "
+                "measurements, a stated uncertainty), and Tc is recomputed. The longest bars show which inputs "
+                "deserve the most care.")
+    if st.button("Run the sensitivity check", type="primary"):
+        with st.spinner("Recomputing Tc for each setting..."):
+            ss.sens = sensitivity(R)
+    if ss.get("sens") is None:
+        return
+    df, base = ss.sens
+    lo = df[["Change low (percent)", "Change high (percent)"]].min(axis=1)
+    hi = df[["Change low (percent)", "Change high (percent)"]].max(axis=1)
+    d = df.assign(lo=lo, hi=hi, span=hi - lo).sort_values("span")
+    fig = go.Figure()
+    fig.add_bar(y=d["Setting"], x=d["span"].clip(lower=0.3), base=d["lo"], orientation="h",
+                marker=dict(color=SERIES_1, cornerradius=4), customdata=np.stack([d["Range"], d["lo"], d["hi"]], 1),
+                hovertemplate="%{y}<br>%{customdata[0]}<br>%{customdata[1]:.1f} to %{customdata[2]:.1f} percent"
+                              "<extra></extra>")
+    fig.add_vline(x=0, line_color="#888", line_width=1)
+    style_fig(fig, f"Change in Tc from {base:.2f} h when each setting is varied", "Change in Tc (percent)", "", 400,
+              False)
+    st.plotly_chart(fig, width="stretch")
+    st.dataframe(df, hide_index=True, width="stretch")
+
+
 def step3():
     R = get_R()
     T = ss.T
@@ -1218,139 +1436,31 @@ def step3():
     st.subheader("Step 3. Travel time and time of concentration")
     sp = b["split_h"]
     c = st.columns(5)
-    c[0].metric("Tc, velocity method", f"{b['tc_velocity_h']:.2f} h", help="The largest travel time to the outlet.")
-    c[1].metric("Catchment area", f"{T['area_km2']:,.2f} km²")
-    c[2].metric("Longest flow path", f"{b['length_m'] / 1000:.2f} km")
-    c[3].metric("Mean overland speed", f"{R['v_overland_mean']:.2f} m/s")
-    c[4].metric("Mean channel speed", f"{R['v_channel_mean']:.2f} m/s")
+    c[0].metric("Tc, velocity method", f"{b['tc_velocity_h']:.2f} h", border=True,
+                help="The largest travel time from any point to the outlet.")
+    c[1].metric("Catchment area", f"{T['area_km2']:,.2f} km²", border=True)
+    c[2].metric("Longest flow path", f"{b['length_m'] / 1000:.2f} km", border=True)
+    c[3].metric("Mean overland speed", f"{R['v_overland_mean']:.2f} m/s", border=True)
+    c[4].metric("Mean channel speed", f"{R['v_channel_mean']:.2f} m/s", border=True)
     tot = max(sum(sp.values()), 1e-9)
     st.caption(f"Along the slowest path: sheet flow {sp['sheet'] * 60:.0f} min ({sp['sheet'] / tot * 100:.0f} %), "
                f"shallow concentrated flow {sp['shallow']:.2f} h ({sp['shallow'] / tot * 100:.0f} %), "
                f"channel flow {sp['channel']:.2f} h ({sp['channel'] / tot * 100:.0f} %).")
     warnings_panel(R)
 
-    st.markdown("<div class='hint'>Background for all maps below:</div>", unsafe_allow_html=True)
-    base_choice()
-    tabs = st.tabs(["Travel time and isochrones", "Flow speed", "Subbasins", "Formula check",
-                    "Sensitivity", "Downloads", "Method and references"])
-    with tabs[0]:
-        edges = tt_edges(R)
-        cols_ = geo_io.ramp(TT_ANCHORS, len(edges) - 1)
-        m = base_map()
-        add_image(m, geo_io.stepped_rgba(ss.R_extra["tt_img"], edges, cols_, 0.78), "Travel time to outlet")
-        if len(ss.R_extra["iso"]):
-            fg = folium.FeatureGroup(name="Isochrones")
-            g = ss.R_extra["iso"].to_crs(4326)
-            folium.GeoJson(g, style_function=lambda f: dict(color="#ffffff", weight=4.5, opacity=0.9),
-                           interactive=False).add_to(fg)
-            folium.GeoJson(g, style_function=lambda f: dict(color=ISOLINE, weight=1.8, opacity=1),
-                           tooltip=folium.GeoJsonTooltip(["Travel time (h)"], aliases=["Isochrone (hours)"])).add_to(fg)
-            for _, r in ss.R_extra["iso_labels"].to_crs(4326).iterrows():
-                folium.Marker([r.geometry.y, r.geometry.x], icon=folium.DivIcon(
-                    html=f'<span style="{PILL}">{fmt_h(r["Travel time (h)"])}</span>', icon_size=(50, 14),
-                    icon_anchor=(25, 7))).add_to(fg)
-            fg.add_to(m)
-        add_boundary(m)
-        add_streams(m)
-        add_line(m, b["slow_path"], "Slowest flow path (sets Tc)", PATH)
-        add_outlet(m)
-        StepColormap(cols_, index=edges, vmin=0, vmax=edges[-1], caption="Travel time to the outlet (hours)").add_to(m)
-        m.get_root().html.add_child(legend_box([
-            ("Isochrone (equal travel time)", LINE(ISOLINE, False, 2)), ("Stream", LINE(STREAM)),
-            ("Slowest flow path", LINE(PATH)), ("Your boundary", LINE(BOUNDARY, True)), ("Outlet", DOT(TEXT))]))
-        show_map(m, "tt", 620)
-        st.caption("Light colours reach the outlet soon, dark blue takes longest. Isochrones every "
-                   f"{fmt_h(R['band_w'])}. Switch layers on and off in the panel at the top right of the map.")
-        ta = R["time_area"]
-        fig = go.Figure()
-        fig.add_scatter(x=ta["time_h"], y=ta["cum_km2"] / T["area_km2"] * 100, mode="lines",
-                        line=dict(color=SERIES_1, width=2), name="Area reaching the outlet",
-                        hovertemplate="%{x:.2f} h: %{y:.1f} %<extra></extra>")
-        style_fig(fig, "Time–area curve", "Travel time (hours)", "Area reaching the outlet (percent)", 330, False)
-        fig.update_yaxes(range=[0, 101])
-        st.plotly_chart(fig, width="stretch")
-
-    with tabs[1]:
-        edges = vel_edges(R)
-        cols_ = geo_io.ramp(VEL_ANCHORS, len(edges) - 1)
-        m = base_map()
-        add_image(m, geo_io.stepped_rgba(ss.R_extra["v_img"], edges, cols_, 0.8), "Flow speed")
-        add_boundary(m)
-        add_streams(m, show=False)
-        add_outlet(m)
-        StepColormap(cols_, index=edges, vmin=edges[0], vmax=edges[-1], caption="Flow speed (m/s)").add_to(m)
-        show_map(m, "vel", 600)
-        v = R["vel"][T["inside"]]
-        ch = R["channel"][T["inside"]]
-        q = lambda a: np.round(np.quantile(a, [0.05, 0.5, 0.95]), 3) if a.size else [np.nan] * 3
-        st.dataframe(pd.DataFrame({
-            "Flow type": ["Overland (sheet and shallow)", "Channel"],
-            "Share of catchment (percent)": [round((1 - ch.mean()) * 100, 1), round(ch.mean() * 100, 1)],
-            "Speed, 5th percentile (m/s)": [q(v[~ch])[0], q(v[ch])[0]],
-            "Speed, median (m/s)": [q(v[~ch])[1], q(v[ch])[1]],
-            "Speed, 95th percentile (m/s)": [q(v[~ch])[2], q(v[ch])[2]],
-        }), hide_index=True, width="stretch")
-        st.caption("Speeds are reported as computed; none are capped. The median sheet flow time on ridge cells is "
-                   f"{R['sheet_h_median'] * 60:.1f} min.")
-
-    with tabs[2]:
-        sdf = subbasin_table(R)
-        edges = tt_edges(R)
-        cols_ = geo_io.ramp(TT_ANCHORS, len(edges) - 1)
-        m = base_map()
-        add_image(m, geo_io.stepped_rgba(ss.R_extra["tt_img"], edges, cols_, 0.45), "Travel time to outlet", show=False)
-        add_subbasins(m, extra=sdf[["Subbasin", "Tc, velocity method (h)"]], show=True)
-        add_streams(m)
-        add_outlet(m)
-        show_map(m, "subs", 520)
-        st.caption("Each subbasin's Tc is the largest travel time to its own outlet (where it joins the next "
-                   "subbasin). Hover over a subbasin to see it.")
-        st.dataframe(sdf, hide_index=True, width="stretch")
-
-    with tabs[3]:
-        bt = basin_table(R)
-        st.markdown("The empirical formulas use only the longest flow path (length, drop, slope) and the area. They "
-                    "were fitted on particular kinds of catchments, so they disagree. They are shown as a cross-check, "
-                    "not as alternatives to the map.")
-        order = bt.sort_values("Tc (hours)")
-        ok = order["Range check"] == "Within tested range"
-        fig = go.Figure()
-        fig.add_bar(y=order["Method"][ok], x=order["Tc (hours)"][ok], orientation="h", name="Within tested range",
-                    marker=dict(color=SERIES_1, cornerradius=4), hovertemplate="%{y}: %{x:.2f} h<extra></extra>")
-        fig.add_bar(y=order["Method"][~ok], x=order["Tc (hours)"][~ok], orientation="h",
-                    name="Outside tested range or no range published",
-                    marker=dict(color=SERIES_1_LIGHT, cornerradius=4), hovertemplate="%{y}: %{x:.2f} h<extra></extra>")
-        style_fig(fig, "Tc of the whole catchment", "Tc (hours)", "", 320)
-        fig.update_layout(barmode="overlay", bargap=0.35,
-                          yaxis=dict(categoryorder="array", categoryarray=list(order["Method"])))
-        st.plotly_chart(fig, width="stretch")
-        st.dataframe(bt, hide_index=True, width="stretch")
-
-    with tabs[4]:
-        st.markdown("Each setting is changed on its own across a range taken from the literature (or, for your own "
-                    "measurements, a stated uncertainty), and Tc is recomputed.")
-        if st.button("Run the sensitivity check", type="primary"):
-            with st.spinner("Recomputing Tc for each setting..."):
-                ss.sens = sensitivity(R)
-        if ss.get("sens") is not None:
-            df, base = ss.sens
-            d = df.assign(lo=df[["Change low (percent)", "Change high (percent)"]].min(axis=1),
-                          hi=df[["Change low (percent)", "Change high (percent)"]].max(axis=1))
-            d = d.assign(span=d["hi"] - d["lo"]).sort_values("span")
-            fig = go.Figure()
-            fig.add_bar(y=d["Setting"], x=d["hi"] - d["lo"], base=d["lo"], orientation="h",
-                        marker=dict(color=SERIES_1, cornerradius=4), customdata=d[["Range"]],
-                        hovertemplate="%{y}<br>%{customdata[0]}<br>%{base:.1f} to %{x:.1f} % change<extra></extra>")
-            fig.add_vline(x=0, line_color="#888", line_width=1)
-            style_fig(fig, f"Change in Tc from {base:.2f} h (percent)", "Change in Tc (percent)", "", 380, False)
-            st.plotly_chart(fig, width="stretch")
-            st.dataframe(df, hide_index=True, width="stretch")
-
-    with tabs[5]:
-        downloads(R)
-
-    with tabs[6]:
-        st.markdown(open(os.path.join(APP_DIR, "help.md"), encoding="utf-8").read())
+    # One view at a time (not tabs): a map drawn inside a hidden tab gets the wrong size and zoom.
+    c1, c2 = st.columns([3, 2])
+    key = _seed("view", "Travel time", VIEWS)
+    view = c1.segmented_control("Show", VIEWS, key=key, label_visibility="collapsed") or "Travel time"
+    _keep("view", view)
+    if view in ("Travel time", "Flow speed", "Subbasins"):
+        with c2:
+            st.markdown("<div class='hint'>Background map</div>", unsafe_allow_html=True)
+            base_choice()
+    st.write("")
+    {"Travel time": view_travel_time, "Flow speed": view_speed, "Subbasins": view_subbasins,
+     "Formula check": view_formulas, "Sensitivity": view_sensitivity, "Downloads": downloads,
+     "Method": lambda R_: st.markdown(open(os.path.join(APP_DIR, "help.md"), encoding="utf-8").read())}[view](R)
 
     nav_buttons(None)
     if st.button("Start again with a new catchment"):
@@ -1385,6 +1495,7 @@ def settings_table(R):
         ("Regional curve exponent b", P("depth_exp"), f"{P('exp_source')} (regional curves: Dunne and Leopold, 1978)"),
         ("Manning's n of channels", P("channel_n"), P("n_source")),
         ("Channel start area (km2)", P("channel_km2"), "User choice, checked against imagery (NEH 630 Ch. 15)"),
+        ("Isochrone spacing (h)", round(iso_step(R), 4), "Display choice only; does not change Tc"),
         ("Minimum slope (m/m)", P("min_slope"), "Numerical floor; tested in sensitivity check"),
         ("Channel slope", "Drop over about 1 km downstream on the filled DEM", "Processing choice"),
         ("Tc, velocity method (h)", round(R["basin"]["tc_velocity_h"], 4), "Result"),
@@ -1393,119 +1504,106 @@ def settings_table(R):
     return pd.DataFrame(rows, columns=["Setting", "Value", "Source"]).astype({"Value": str})
 
 
-def png_map(R):
+def png_maps(R):
     T = ss.T
-    tr = ss.tr
-    ny, nx = T["shape"]
-    ext = [tr.c / 1000, (tr.c + nx * tr.a) / 1000, (tr.f + ny * tr.e) / 1000, tr.f / 1000]
-    ins = T["inside"].reshape(ny, nx)
-    fig, ax = plt.subplots(figsize=(8.5, 7.5), dpi=200)
-    hs = geo_io.hillshade(ss.z, ss.valid, T["dx"])
-    ax.imshow(hs, extent=ext, cmap="Greys_r", vmin=-0.3, vmax=1.2, interpolation="nearest")
-    from matplotlib.colors import BoundaryNorm, ListedColormap
-    edges = tt_edges(R)
-    cols_ = geo_io.ramp(TT_ANCHORS, len(edges) - 1)
-    cmap = ListedColormap(cols_)
-    im = ax.imshow(np.where(ins, R["travel_h"].reshape(ny, nx), np.nan), extent=ext, cmap=cmap,
-                   norm=BoundaryNorm(edges, cmap.N), alpha=0.8, interpolation="nearest")
-    for _, r in ss.R_extra["iso"].iterrows():
-        x, y = r.geometry.xy
-        ax.plot(np.array(x) / 1000, np.array(y) / 1000, color=ISOLINE, lw=0.6)
-    for _, r in ss.R_extra["iso_labels"].iterrows():
-        ax.text(r.geometry.x / 1000, r.geometry.y / 1000, fmt_h(r["Travel time (h)"]), fontsize=6, ha="center",
-                va="center", color=TEXT, bbox=dict(boxstyle="round,pad=0.1", fc="white", ec="none", alpha=0.75))
-    for _, r in ss.TL["streams"].iterrows():
-        x, y = r.geometry.xy
-        w = 0.3 + 0.35 * r["Stream order"]
-        ax.plot(np.array(x) / 1000, np.array(y) / 1000, color="white", lw=w + 0.8, solid_capstyle="round")
-        ax.plot(np.array(x) / 1000, np.array(y) / 1000, color=STREAM, lw=w, solid_capstyle="round")
-    line = geo_io.path_line(R["basin"]["slow_path"], T["shape"], tr)
-    if line is not None:
-        x, y = line.xy
-        ax.plot(np.array(x) / 1000, np.array(y) / 1000, color="white", lw=2.6)
-        ax.plot(np.array(x) / 1000, np.array(y) / 1000, color=PATH, lw=1.5, label="Slowest flow path")
+    shp = T["shape"]
     o = ss.TL["outlets"]
     r = o[o["Main"]].iloc[0]
-    ax.plot(r.geometry.x / 1000, r.geometry.y / 1000, "o", ms=7, mfc=TEXT, mec="white", mew=1.2, zorder=6)
-    bb = ss.TL["basin"].total_bounds / 1000
-    pad = 0.05 * max(bb[2] - bb[0], bb[3] - bb[1])
-    ax.set_xlim(bb[0] - pad, bb[2] + pad)
-    ax.set_ylim(bb[1] - pad, bb[3] + pad)
-    ax.set_xlabel(f"Easting (km), UTM EPSG {ss.epsg}")
-    ax.set_ylabel("Northing (km)")
-    ax.set_title(f"Travel time to the outlet. Area {T['area_km2']:.1f} km², Tc {R['basin']['tc_velocity_h']:.2f} h",
-                 fontsize=10)
-    for s_ in ax.spines.values():
-        s_.set_color("#999999")
-    cb = fig.colorbar(im, ax=ax, shrink=0.75, ticks=edges)
-    cb.set_label("Travel time to the outlet (hours)")
-    ax.set_aspect("equal")
-    fig.tight_layout()
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png")
-    plt.close(fig)
-    return buf.getvalue()
+    oxy = (r.geometry.x, r.geometry.y)
+    step = iso_step(R)
+    edges = tt_edges(R, step)
+    lines, labels = iso_layers(R, step)
+    tt = figures.travel_time_png(
+        ss.z, ss.valid, T["inside"].reshape(shp), R["travel_h"].reshape(shp), ss.tr, edges,
+        geo_io.ramp(TT_ANCHORS, len(edges) - 1), ss.TL["streams"], ss.TL["basin"], oxy,
+        geo_io.path_line(R["basin"]["slow_path"], shp, ss.tr), T["area_km2"], R["basin"]["tc_velocity_h"], ss.epsg,
+        iso_lines=lines, iso_labels=labels, label_every=label_every(R, step))
+    tcs = {s_["id"]: s_["tc_velocity_h"] for s_ in R["subbasins"]}
+    tmax = max(tcs.values())
+    st_ = tc_core.nice_step(tmax / 7)
+    e2 = [round(i * st_, 6) for i in range(int(np.ceil(tmax / st_ - 1e-9)) + 1)]
+    sb = figures.subbasin_png(ss.z, ss.valid, T["sub"].reshape(shp), ss.tr, ss.TL["subbasins"],
+                              ss.TL["subbasin_labels"], tcs, e2, geo_io.ramp(TT_ANCHORS, max(len(e2) - 1, 1)),
+                              ss.TL["streams"], ss.TL["basin"], oxy, ss.epsg)
+    return tt, sb
 
 
 def downloads(R):
-    T = ss.T
-    if not st.button("Prepare the download files", type="primary"):
-        st.caption("Builds an Excel workbook (results, settings and sources), GeoTIFFs, map layers and a PNG map.")
+    dl_key = (ss.R_key, iso_step(R), ss.get("sens") is not None)
+    if st.button("Prepare the download files", type="primary"):
+        with st.spinner("Preparing files (maps are drawn at print quality, this takes a few seconds)..."):
+            files_ = make_files(R)
+            ss.dl = (dl_key, files_, zip_files(files_))
+    if ss.get("dl") is None or ss.dl[0] != dl_key:
+        st.caption("Builds an Excel workbook (results, settings and sources), GeoTIFFs, map layers and two PNG maps. "
+                   "Run the sensitivity check first to include it.")
         return
-    with st.spinner("Preparing files..."):
-        shp = T["shape"]
-        ins = T["inside"].reshape(shp)
-        buf = io.BytesIO()
-        with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-            settings_table(R).to_excel(xw, sheet_name="Settings and sources", index=False)
-            basin_table(R).to_excel(xw, sheet_name="Whole catchment", index=False)
-            subbasin_table(R).to_excel(xw, sheet_name="Subbasins", index=False)
-            time_area_table(R).to_excel(xw, sheet_name="Time-area curve", index=False)
-            if ss.get("lc_grid") is not None and P("lc_source") != LC_ONE:
-                landcover.shares(ss.lc_grid, T["inside"], ss.lc_table).to_excel(xw, sheet_name="Land cover", index=False)
-            if ss.get("sens") is not None:
-                ss.sens[0].to_excel(xw, sheet_name="Sensitivity", index=False)
-            for ws in xw.book.worksheets:
-                for col in ws.columns:
-                    width = max(len(str(c.value)) if c.value is not None else 0 for c in col)
-                    ws.column_dimensions[col[0].column_letter].width = min(max(10, width + 2), 70)
-                ws.freeze_panes = "A2"
-        layers = dict(ss.TL)
-        layers.pop("subbasin_labels", None)
-        layers.pop("flow_paths", None)
-        layers["isochrone_lines"] = ss.R_extra["iso"]
-        layers["isochrone_bands"] = geo_io.isochrone_bands(R["travel_h"].reshape(shp), ins, ss.tr, ss.crs,
-                                                           R["band_w"], T["dx"])
-        sl = geo_io.path_line(R["basin"]["slow_path"], shp, ss.tr)
-        if sl is not None:
-            layers["slowest_flow_path"] = gpd.GeoDataFrame({"Name": ["Slowest flow path"]}, geometry=[sl], crs=ss.crs)
-        layers["subbasins"] = layers["subbasins"].merge(
-            subbasin_table(R)[["Subbasin", "Tc, velocity method (h)", "Drains to"]], on="Subbasin", how="left")
-        k, _, _ = lc_params()
-        k_grid = np.broadcast_to(np.asarray(k, float), T["inside"].shape).reshape(shp)
-        files = {
-            "Spatial Tc results.xlsx": buf.getvalue(),
-            "Travel time to outlet (hours).tif": geo_io.geotiff_bytes(np.where(ins, R["travel_h"].reshape(shp), np.nan), ss.tr, ss.crs),
-            "Flow speed (m per s).tif": geo_io.geotiff_bytes(np.where(ins, R["vel"].reshape(shp), np.nan), ss.tr, ss.crs),
-            "Overland coefficient k (m per s).tif": geo_io.geotiff_bytes(np.where(ins & ~R["channel"].reshape(shp), k_grid, np.nan), ss.tr, ss.crs),
-            "DEM used (m).tif": geo_io.geotiff_bytes(np.where(ss.valid, ss.z, np.nan), ss.tr, ss.crs),
-            "Map layers (GeoJSON).zip": geo_io.zip_layers(layers, "geojson"),
-            "Map layers (shapefiles).zip": geo_io.zip_layers(layers, "shp"),
-            "Travel time map.png": png_map(R),
-        }
-        allbuf = io.BytesIO()
-        with zipfile.ZipFile(allbuf, "w", zipfile.ZIP_DEFLATED) as z:
-            for k_, v in files.items():
-                z.writestr(k_, v)
-    st.download_button("Download everything (zip)", allbuf.getvalue(), "Spatial Tc results.zip", type="primary",
-                       width="stretch")
-    cols_ = st.columns(4)
+    files = ss.dl[1]
+    st.download_button("Download everything (zip)", ss.dl[2],
+                       "Spatial Tc results.zip", type="primary", width="stretch")
+    cols_ = st.columns(3)
     for i, (k_, v) in enumerate(files.items()):
-        cols_[i % 4].download_button(k_, v, k_, width="stretch")
-    if ss.get("sens") is None:
-        st.caption("Tip: run the sensitivity check first to include it in the Excel file.")
-    st.image(files["Travel time map.png"], caption="Travel time map (PNG)", width=640)
+        cols_[i % 3].download_button(k_, v, k_, width="stretch", key=f"dl_{i}")
+    c1, c2 = st.columns(2)
+    c1.image(files["Travel time map.png"], caption="Travel time map")
+    c2.image(files["Subbasin Tc map.png"], caption="Subbasin Tc map")
     st.caption("GeoTIFFs and shapefiles are in the local UTM zone; GeoJSON layers are in latitude and longitude.")
+
+
+def zip_files(files):
+    allbuf = io.BytesIO()
+    with zipfile.ZipFile(allbuf, "w", zipfile.ZIP_DEFLATED) as z:
+        for k_, v in files.items():
+            z.writestr(k_, v)
+    return allbuf.getvalue()
+
+
+def make_files(R):
+    T = ss.T
+    shp = T["shape"]
+    ins = T["inside"].reshape(shp)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        settings_table(R).to_excel(xw, sheet_name="Settings and sources", index=False)
+        basin_table(R).to_excel(xw, sheet_name="Whole catchment", index=False)
+        subbasin_table(R).to_excel(xw, sheet_name="Subbasins", index=False)
+        time_area_table(R).to_excel(xw, sheet_name="Time-area curve", index=False)
+        if ss.get("lc_grid") is not None and P("lc_source") != LC_ONE:
+            landcover.shares(ss.lc_grid, T["inside"], ss.lc_table).to_excel(xw, sheet_name="Land cover", index=False)
+        if ss.get("sens") is not None:
+            ss.sens[0].to_excel(xw, sheet_name="Sensitivity", index=False)
+        for ws in xw.book.worksheets:
+            for col in ws.columns:
+                width = max(len(str(c.value)) if c.value is not None else 0 for c in col)
+                ws.column_dimensions[col[0].column_letter].width = min(max(10, width + 2), 70)
+            ws.freeze_panes = "A2"
+    layers = dict(ss.TL)
+    layers.pop("subbasin_labels", None)
+    layers.pop("flow_paths", None)
+    step = iso_step(R)
+    layers["isochrone_lines"] = iso_layers(R, step)[0]
+    layers["isochrone_bands"] = geo_io.isochrone_bands(R["travel_h"].reshape(shp), ins, ss.tr, ss.crs,
+                                                       step, T["dx"])
+    sl = geo_io.path_line(R["basin"]["slow_path"], shp, ss.tr)
+    if sl is not None:
+        layers["slowest_flow_path"] = gpd.GeoDataFrame({"Name": ["Slowest flow path"]}, geometry=[sl], crs=ss.crs)
+    layers["subbasins"] = layers["subbasins"].merge(
+        subbasin_table(R)[["Subbasin", "Tc, velocity method (h)", "Drains to"]], on="Subbasin", how="left")
+    tt_png, sb_png = png_maps(R)
+    k, _, _ = lc_params()
+    k_grid = np.broadcast_to(np.asarray(k, float), T["inside"].shape).reshape(shp)
+    files = {
+        "Spatial Tc results.xlsx": buf.getvalue(),
+        "Travel time to outlet (hours).tif": geo_io.geotiff_bytes(np.where(ins, R["travel_h"].reshape(shp), np.nan), ss.tr, ss.crs),
+        "Flow speed (m per s).tif": geo_io.geotiff_bytes(np.where(ins, R["vel"].reshape(shp), np.nan), ss.tr, ss.crs),
+        "Overland coefficient k (m per s).tif": geo_io.geotiff_bytes(np.where(ins & ~R["channel"].reshape(shp), k_grid, np.nan), ss.tr, ss.crs),
+        "DEM used (m).tif": geo_io.geotiff_bytes(np.where(ss.valid, ss.z, np.nan), ss.tr, ss.crs),
+        "Map layers (GeoJSON).zip": geo_io.zip_layers(layers, "geojson"),
+        "Map layers (shapefiles).zip": geo_io.zip_layers(layers, "shp"),
+        "Travel time map.png": tt_png,
+        "Subbasin Tc map.png": sb_png,
+    }
+    return files
 
 
 # ---------------------------------------------------------------------------

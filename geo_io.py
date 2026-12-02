@@ -252,7 +252,6 @@ def smooth_in_mask(arr, mask, sigma=1.0):
 def isochrone_lines(travel_h, inside, tr, crs, band_w, tmax, dx):
     """Smooth isochrone lines (equal travel time) from the travel-time grid."""
     import contourpy
-    from scipy.ndimage import gaussian_filter
     ts = np.ma.masked_invalid(smooth_in_mask(travel_h, inside, 1.5))
     ny, nx = ts.shape
     xs = tr.c + (np.arange(nx) + 0.5) * tr.a
@@ -280,17 +279,25 @@ def isochrone_bands(travel_h, inside, tr, crs, band_w, dx):
 
 
 def label_points(lines, field):
-    """One label position per line (its middle), for map text labels."""
+    """One label per level, on the longest line of that level, placed at the
+    line's middle and turned to follow the line (Angle, in degrees, kept upright)."""
     pts = []
     for _, r in lines.iterrows():
         g = r.geometry
         if g.length <= 0:
             continue
-        pts.append({field: r[field], "geometry": g.interpolate(0.5, normalized=True), "len": g.length})
+        p0 = g.interpolate(0.47, normalized=True)
+        p1 = g.interpolate(0.53, normalized=True)
+        ang = math.degrees(math.atan2(p1.y - p0.y, p1.x - p0.x))
+        if ang > 90:
+            ang -= 180
+        elif ang < -90:
+            ang += 180
+        pts.append({field: r[field], "Angle": round(ang, 1), "geometry": g.interpolate(0.5, normalized=True),
+                    "len": g.length})
     if not pts:
-        return gpd.GeoDataFrame({field: []}, geometry=[], crs=lines.crs)
+        return gpd.GeoDataFrame({field: [], "Angle": []}, geometry=[], crs=lines.crs)
     out = gpd.GeoDataFrame(pts, crs=lines.crs)
-    # keep the longest few lines per level so labels do not crowd
     out = out.sort_values("len", ascending=False).groupby(field).head(1)
     return out.drop(columns=["len"])
 
