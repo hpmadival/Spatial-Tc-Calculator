@@ -26,6 +26,20 @@ The approach (a velocity field on a DEM, summed along flow paths) follows Maidme
 5. **Travel time.** Time to cross a cell = flow length ÷ speed. Summed along the flow path to the outlet, this gives each cell's travel time. **Tc = the largest travel time.** Each subbasin's Tc is the largest travel time to its own outlet.
 6. **Isochrones** are lines of equal travel time. The **time–area curve** is the share of the catchment that reaches the outlet within each time.
 
+### Getting your inputs
+
+The tool gives **no general value** for anything that describes your own catchment. Each of these must come from data for your site; the app asks questions and has small calculators to help.
+
+| Input | How to get it | Method and source |
+|---|---|---|
+| 2-year 24-hour rainfall P2 | Annual maximum daily rainfall from a rain gauge (best), or from IMD gridded rainfall (0.25°, Pai et al., 2014), or a published frequency analysis | Gumbel distribution by the method of moments, frequency factor K = −0.164 for 2 years (Chow, Maidment and Mays, 1988). Fixed-day (08:30 to 08:30) totals × 1.13 to get a true 24-hour maximum (Hershfield, 1961). Gridded values are areal averages, usually lower than gauge values |
+| Bankfull mean depth at the outlet | Surveyed cross-section from a gauging station (CWC or state department), bridge or weir drawings, or a field visit using bankfull indicators | Mean depth = bankfull area ÷ bankfull top width. Bankfull indicators: top of point bars, change to permanent vegetation, break in bank slope (Harrelson et al., 1994). Bankfull flow recurs about every 1 to 2 years (Dunne and Leopold, 1978) |
+| Regional curve exponent b | Bankfull depth at a second site with a known drainage area, or a published regional curve | b = ln(d1/d2) ÷ ln(A1/A2). Without data, 0.30, with 0.30 to 0.42 tested in the sensitivity check (Dunne and Leopold, 1978) |
+| Manning's n of the channels | Description of the main channel (bed material, winding, pools, weeds) | Chow (1959) Table 5-6; check against the photographs of measured channels in Barnes (1967) |
+| Channel start area | Where the smallest channels start on satellite images or Survey of India 1:50,000 toposheets | NEH 630 Ch. 15: channel flow begins where channels are visible on photographs or maps |
+
+The app records where each value came from and writes it into the "Settings and sources" sheet of the Excel download.
+
 ### Settings and where they come from
 
 | Setting | Default | Source |
@@ -60,11 +74,15 @@ No speeds are capped. Unrealistic speeds (channel speeds above 5 m/s) are report
 ### References
 
 - Barnes, R., Lehman, C., Mulla, D. (2014). Priority-flood: An optimal depression-filling and watershed-labeling algorithm for digital elevation models. *Computers & Geosciences*, 62, 117–127.
+- Barnes, H.H. (1967). Roughness characteristics of natural channels. USGS Water-Supply Paper 1849.
 - Chow, V.T. (1959). *Open-Channel Hydraulics*. McGraw-Hill, New York.
+- Chow, V.T., Maidment, D.R., Mays, L.W. (1988). *Applied Hydrology*. McGraw-Hill, New York.
 - Dunne, T., Leopold, L.B. (1978). *Water in Environmental Planning*. W.H. Freeman, San Francisco.
 - European Space Agency (2021). Copernicus DEM GLO-30. doi:10.5270/ESA-c5d3d65.
 - Giandotti, M. (1934). Previsione delle piene e delle magre dei corsi d'acqua. *Memorie e Studi Idrografici*, 8, 107–117.
 - Grimaldi, S., Petroselli, A., Tauro, F., Porfiri, M. (2012). Time of concentration: a paradox in modern hydrology. *Hydrological Sciences Journal*, 57(2), 217–228.
+- Harrelson, C.C., Rawlins, C.L., Potyondy, J.P. (1994). Stream channel reference sites: an illustrated guide to field technique. USDA Forest Service General Technical Report RM-245.
+- Hershfield, D.M. (1961). Rainfall frequency atlas of the United States. Technical Paper 40, US Weather Bureau, Washington, DC.
 - Horn, B.K.P. (1981). Hill shading and the reflectance map. *Proceedings of the IEEE*, 69(1), 14–47.
 - Indian Roads Congress (2004). IRC SP-13: Guidelines for the Design of Small Bridges and Culverts. New Delhi.
 - Kirpich, Z.P. (1940). Time of concentration of small agricultural watersheds. *Civil Engineering*, 10(6), 362.
@@ -72,6 +90,7 @@ No speeds are capped. Unrealistic speeds (channel speeds above 5 m/s) are report
 - Maidment, D.R., Olivera, F., Calver, A., Eatherall, A., Fraczek, W. (1996). Unit hydrograph derived from a spatially distributed velocity field. *Hydrological Processes*, 10(6), 831–844.
 - Melesse, A.M., Graham, W.D. (2004). Storm runoff prediction based on a spatially distributed travel time method utilizing remote sensing and GIS. *Journal of the American Water Resources Association*, 40(4), 863–879.
 - O'Callaghan, J.F., Mark, D.M. (1984). The extraction of drainage networks from digital elevation data. *Computer Vision, Graphics, and Image Processing*, 28(3), 323–344.
+- Pai, D.S., Sridhar, L., Rajeevan, M., Sreejith, O.P., Satbhai, N.S., Mukhopadhyay, B. (2014). Development of a new high spatial resolution (0.25° × 0.25°) long period (1901–2010) daily gridded rainfall data set over India and its comparison with existing data sets over the region. *Mausam*, 65(1), 1–18.
 - Pilgrim, D.H., Cordery, I. (1993). Flood runoff. In: Maidment, D.R. (ed.), *Handbook of Hydrology*, McGraw-Hill (Bransby Williams formula).
 - USDA-NRCS (2010). National Engineering Handbook, Part 630 Hydrology, Chapter 15: Time of Concentration. Washington, DC.
 - USDA-SCS (1986). Urban Hydrology for Small Watersheds, Technical Release 55 (TR-55). Washington, DC.

@@ -742,6 +742,187 @@ def lc_rgba(grid, table):
     return rgba, legend
 
 
+# ---------------------------------------------------------------------------
+# Guides: how to get each value (questions + small calculators)
+# ---------------------------------------------------------------------------
+P2_SOURCES = ["Not recorded", "Frequency analysis of a rain gauge station", "Frequency analysis of IMD gridded data",
+              "Published report or isopluvial map", "Other"]
+DEPTH_SOURCES = ["Not recorded", "Surveyed cross-section at the outlet", "Gauging station cross-section",
+                 "Bridge or structure drawings", "Field measurement of bankfull indicators", "Published regional curve",
+                 "Other"]
+EXP_SOURCES = ["Literature default (0.30)", "Fitted from my own two (or more) sites", "Published regional curve",
+               "Other"]
+N_SOURCES = ["Chow (1959) table, chosen from the channel description", "Field visit with photo guide (Barnes, 1967)",
+             "Calibrated from measured flows", "Other"]
+
+# Chow (1959), Table 5-6, natural streams: description -> (minimum, normal, maximum)
+CHOW_N = {
+    "Minor stream on a plain: clean, straight, full, no riffles or deep pools": (0.025, 0.030, 0.033),
+    "Minor stream on a plain: as above, but more stones and weeds": (0.030, 0.035, 0.040),
+    "Minor stream on a plain: clean, winding, some pools and shoals": (0.033, 0.040, 0.045),
+    "Minor stream on a plain: winding, some weeds and stones": (0.035, 0.045, 0.050),
+    "Minor stream on a plain: winding, more stones, weeds": (0.045, 0.050, 0.060),
+    "Minor stream on a plain: sluggish, weedy, deep pools": (0.050, 0.070, 0.080),
+    "Minor stream on a plain: very weedy, deep pools, or heavy timber and brush": (0.075, 0.100, 0.150),
+    "Mountain stream (no vegetation in channel, steep banks): gravel, cobbles, few boulders": (0.030, 0.040, 0.050),
+    "Mountain stream (no vegetation in channel, steep banks): cobbles with large boulders": (0.040, 0.050, 0.070),
+}
+
+
+def gumbel_p2(values, hershfield=True):
+    """2-year rainfall from annual maximum daily rainfall by Gumbel's distribution,
+    method of moments. Frequency factor K_T = -(sqrt(6)/pi) (0.5772 + ln ln(T/(T-1)))
+    (Chow, Maidment and Mays, 1988); for T = 2, K = -0.164. Fixed-day (08:30 to
+    08:30) totals are converted to a true 24-hour maximum with Hershfield's (1961)
+    factor 1.13."""
+    x = np.asarray(values, float)
+    K = -(np.sqrt(6) / np.pi) * (0.5772 + np.log(np.log(2.0)))
+    p = x.mean() + K * x.std(ddof=1)
+    return p * (1.13 if hershfield else 1.0), K
+
+
+def _set(name, v):
+    ss["p_" + name] = v
+    ss["w_" + name] = v
+
+
+def rainfall_guide():
+    with st.expander("How do I get P2? (questions and a calculator)"):
+        st.markdown(
+            "**Answer these questions first:**\n"
+            "1. *Is there a rain gauge in or near the catchment with a long record of daily data?* "
+            "If yes, use it: a gauge measures rainfall at a point, which is what P2 means. The longer the record, "
+            "the better; with fewer than about 20 years the estimate is very uncertain.\n"
+            "2. *If not, can you use IMD gridded rainfall (0.25°, 1901 onwards; Pai et al., 2014)?* "
+            "You can get it with the IMD Data Puller app or the imdlib Python package. Note: a grid value is the "
+            "average over a cell of about 25 km, so it is usually **lower** than a gauge value. Use the grid cell "
+            "that covers most of the catchment.\n"
+            "3. *Are your daily totals for a fixed day (for example 08:30 to 08:30, as IMD's are)?* Then the true "
+            "largest 24-hour rainfall is a bit higher. Hershfield (1961) found it is about 1.13 times the fixed-day "
+            "value.\n"
+            "4. *Is there a published value?* A frequency analysis for your area in a report or paper can be used. "
+            "Write down the source.\n\n"
+            "**How to work it out:** for each year, take the largest daily rainfall (the *annual maximum series*). "
+            "Fit a Gumbel distribution, the standard method in Indian practice, and read the 2-year value. The "
+            "calculator below does this.")
+        st.markdown("**Calculator:** paste one annual maximum daily rainfall (mm) per year, one per line or "
+                    "separated by commas.")
+        txt = st.text_area("Annual maximum daily rainfall (mm)", key="am_text", height=120,
+                           placeholder="112\n96.5\n140\n...")
+        hers = st.checkbox("My daily totals are for a fixed day (multiply by 1.13, Hershfield 1961)", value=True,
+                           key="am_hers")
+        vals = []
+        for tok in txt.replace(",", "\n").replace(";", "\n").split():
+            try:
+                vals.append(float(tok))
+            except ValueError:
+                pass
+        if len(vals) >= 2:
+            p2, K = gumbel_p2(vals, hers)
+            c = st.columns(4)
+            c[0].metric("Years", len(vals))
+            c[1].metric("Mean (mm)", f"{np.mean(vals):.1f}")
+            c[2].metric("Standard deviation (mm)", f"{np.std(vals, ddof=1):.1f}")
+            c[3].metric("P2 (mm)", f"{p2:.1f}")
+            st.caption(f"P2 = (mean + K × standard deviation){' × 1.13' if hers else ''}, with Gumbel frequency "
+                       f"factor K = {K:.3f} for a 2-year return period (Chow, Maidment and Mays, 1988).")
+            if len(vals) < 20:
+                st.warning("Fewer than 20 years: the estimate is uncertain. Use a longer record if you can.")
+            st.button("Use this value", key="use_p2", on_click=lambda: (_set("p2_mm", round(float(p2), 1)),
+                      _set("p2_source", "Frequency analysis of a rain gauge station"
+                           if P("p2_source") == "Not recorded" else P("p2_source"))))
+
+
+def depth_guide():
+    with st.expander("How do I get the bankfull depth? (questions)"):
+        st.markdown(
+            "**Bankfull** is the water level at which the river just fills its channel, before spilling onto the "
+            "floodplain. It happens on average every 1 to 2 years (Dunne and Leopold, 1978). The **mean depth** is "
+            "the cross-section area at bankfull divided by the bankfull top width.\n\n"
+            "**Answer these questions, in this order:**\n"
+            "1. *Is there a gauging station (for example CWC or the state water resources department) at or near the "
+            "outlet?* Ask for the surveyed cross-section. Find the bankfull level (where the bank meets the "
+            "floodplain), then depth = area below that level ÷ top width.\n"
+            "2. *Is there a bridge, weir or culvert at the outlet?* Its design drawings usually show the river "
+            "cross-section.\n"
+            "3. *Can you visit the outlet?* Find the bankfull level from field signs: the top of point bars, a "
+            "change from bare bank to permanent vegetation, a break in bank slope, or stain lines. Measure the depth "
+            "at several points across the channel and average them (Harrelson et al., 1994).\n"
+            "4. *Is there a published regional curve (bankfull depth against drainage area) for your region?* Read "
+            "the depth at your outlet's drainage area.\n\n"
+            "If none of these is possible, the tool cannot give you a value: channel depth differs too much from river "
+            "to river. The sensitivity check in step 3 shows how much Tc changes for half and 1.5 times your depth.")
+        st.caption(f"Your outlet's drainage area is {ss.T['area_km2']:,.1f} km².")
+
+
+def exponent_guide():
+    with st.expander("How do I get b? (questions and a calculator)"):
+        st.markdown(
+            "**Answer this question:** *Do you have the bankfull depth at a second site upstream* (another cross-section, "
+            "gauge or field measurement) *with a known drainage area?*\n"
+            "- **Yes:** the calculator below fits b from your two sites: b = ln(d1 / d2) ÷ ln(A1 / A2). More sites "
+            "give a better fit (a straight line on a log–log plot).\n"
+            "- **No, but there is a published regional curve for your region:** use its exponent.\n"
+            "- **No:** keep the literature value 0.30. Published regional curves give about 0.3 to 0.42 "
+            "(Dunne and Leopold, 1978), and the sensitivity check tests 0.30 and 0.42.")
+        if P("depth_out") is None:
+            st.caption("Enter the outlet depth above first.")
+            return
+        c = st.columns(2)
+        d2 = c[0].number_input("Bankfull depth at the second site (m)", 0.01, 50.0, value=None, key="b_d2")
+        a2 = c[1].number_input("Drainage area of the second site (km²)", 0.01, 1e6, value=None, key="b_a2")
+        if d2 and a2:
+            A1, d1 = ss.T["area_km2"], float(P("depth_out"))
+            if abs(np.log(A1 / a2)) < 0.1:
+                st.warning("The two sites have almost the same drainage area, so b cannot be fitted from them.")
+            else:
+                b = float(np.log(d1 / d2) / np.log(A1 / a2))
+                st.metric("Fitted b", f"{b:.3f}")
+                if not 0.1 <= b <= 0.6:
+                    st.warning("This b is outside 0.1 to 0.6. Check the two depths and areas.")
+                else:
+                    st.button("Use this value", key="use_b", on_click=lambda: (
+                        _set("depth_exp", round(b, 3)), _set("exp_source", "Fitted from my own two (or more) sites")))
+
+
+def manning_guide():
+    with st.expander("How do I choose Manning's n? (questions)"):
+        st.markdown(
+            "**Answer these questions about the main channel:**\n"
+            "1. *Is it a mountain stream?* (steep, with no vegetation in the channel and steep banks)\n"
+            "2. *What is the bed made of?* (sand, gravel, cobbles, boulders)\n"
+            "3. *Is the channel straight or winding? Are there pools, weeds, stones, or fallen trees?*\n\n"
+            "Then pick the description below that matches best; it fills in Chow's (1959) normal value. To check "
+            "your choice, compare the river with the photographs of measured channels in Barnes (1967), *Roughness "
+            "characteristics of natural channels*, USGS Water-Supply Paper 1849, which is free online. Most "
+            "catchments have different channels in different parts. Use the description for the main river, and let "
+            "the sensitivity check show the effect of the range.")
+        pick = st.selectbox("Description of the main channel (Chow, 1959)", ["Choose a description"] + list(CHOW_N),
+                            key="n_pick")
+        if pick in CHOW_N:
+            lo, nor, hi = CHOW_N[pick]
+            st.caption(f"Minimum {lo:.3f}, normal {nor:.3f}, maximum {hi:.3f}.")
+            st.button(f"Use the normal value {nor:.3f}", key="use_n", on_click=lambda: (
+                _set("channel_n", nor), _set("n_source", "Chow (1959) table, chosen from the channel description")))
+
+
+def start_guide():
+    with st.expander("How do I choose where channels start? (questions)"):
+        st.markdown(
+            "NEH 630 (Chapter 15) says channel flow begins where channels can be seen: on aerial photographs, on "
+            "surveyed cross-sections, or as blue lines on topographic maps. In India, the Survey of India "
+            "1:50,000 toposheets show these streams.\n\n"
+            "**Answer these questions:**\n"
+            "1. *On a satellite image or toposheet, where do the smallest streams in your catchment start?*\n"
+            "2. *Roughly how big is the area draining to those starting points?* That area is the value to enter.\n\n"
+            "**How to check:** after computing the results, switch the map background to Satellite. If the blue "
+            "streams start too far uphill (on slopes with no visible channel), increase this value. If they start "
+            "too far downhill, decrease it. The sensitivity check tests a quarter and 4 times your value.\n\n"
+            "**Minimum slope** is not a property of the river: it only stops a perfectly flat cell from giving an "
+            "infinite time. Keep the default unless the results warn that many cells use it.")
+
+
+
 def settings_ok():
     """List of things still missing before results can be computed."""
     miss = []
@@ -838,40 +1019,54 @@ def step2():
         st.caption("Upload your land cover map to continue (any projection; class codes as whole numbers).")
 
     st.markdown("#### 2. Rainfall for sheet flow")
-    explain("Sheet flow (NEH 630 Ch. 15, eq. 15-8; TR-55, 1986) needs the **2-year, 24-hour rainfall P2**. It is the "
-            "rainfall depth in 24 hours that is equalled or exceeded on average once in 2 years at your site. Take it "
-            "from a station frequency analysis, an IMD isopluvial map, or IMD gridded data. Sheet flow is limited to "
-            "the first 100 ft (30.5 m) of each flow path.")
-    num("2-year 24-hour rainfall P2 (mm) — required", "p2_mm", 1.0, 2000.0, None, 5.0, placeholder="Enter a value")
+    st.markdown("Sheet flow (NEH 630 Ch. 15, eq. 15-8; TR-55, 1986) needs the **2-year, 24-hour rainfall P2**: the "
+                "24-hour rainfall depth that is reached or exceeded, on average, once every 2 years at your site. There "
+                "is no general value. It must come from rainfall records for your catchment.")
+    rainfall_guide()
+    c = st.columns([1, 1])
+    num("2-year 24-hour rainfall P2 (mm) — required", "p2_mm", 1.0, 2000.0, None, 5.0, placeholder="Enter a value",
+        container=c[0])
+    sel("Where does this value come from?", "p2_source", P2_SOURCES, P2_SOURCES[0], container=c[1])
 
     st.markdown("#### 3. Channels")
-    explain(
-        "In channels the speed comes from **Manning's equation**, V = R^(2/3) S^(1/2) / n, at **bankfull** flow "
-        "(NEH 630 Ch. 15). The hydraulic radius R is taken as the bankfull mean depth (a fair approximation for "
-        "channels much wider than they are deep; Chow, 1959).\n\n"
-        "**Depth along the network.** Bankfull depth grows with drainage area as a power law, called a regional curve "
-        "(Dunne and Leopold, 1978): depth = d(outlet) × (A / A outlet)^b. You give the depth at the outlet (from a "
-        "surveyed cross-section, a gauging station, or a field visit) and the exponent b. Published regional curves "
-        "give b of about 0.3 to 0.42.\n\n"
-        "**Manning's n** for natural streams (Chow, 1959): 0.030 for clean straight streams, 0.040 for clean winding "
-        "streams or mountain streams with gravel and cobbles, 0.050 for cobbles with large boulders, 0.070 for "
-        "sluggish weedy reaches.\n\n"
-        "**Where channels start.** Channel flow starts at the upstream area you set. NEH 630 says channels begin where "
-        "they are visible on aerial photographs or maps, so switch the background to Satellite on the results map and "
-        "check that the drawn streams match the real ones.")
-    c = st.columns(3)
+    st.markdown("In channels the speed comes from **Manning's equation**, V = R^(2/3) S^(1/2) / n, at **bankfull** "
+                "flow (NEH 630 Ch. 15). R is taken as the bankfull mean depth, which is fair for channels much wider "
+                "than they are deep (Chow, 1959). Depth grows downstream with drainage area A as a regional curve "
+                "(Dunne and Leopold, 1978): **depth = d(outlet) × (A / A outlet)^b**. These values depend on your "
+                "river, so each one below says how to get it and asks the questions that decide it.")
+
+    st.markdown("##### a. Bankfull mean depth at the outlet")
+    depth_guide()
+    c = st.columns([1, 1])
     num("Bankfull mean depth at the outlet (m) — required", "depth_out", 0.05, 50.0, None, 0.1,
         container=c[0], placeholder="Enter a value")
-    num("Regional curve exponent b", "depth_exp", 0.1, 0.6, 0.30, 0.01, container=c[1],
+    sel("Where does this value come from?", "depth_source", DEPTH_SOURCES, DEPTH_SOURCES[0], container=c[1])
+
+    st.markdown("##### b. How fast depth grows downstream (exponent b)")
+    exponent_guide()
+    c = st.columns([1, 1])
+    num("Regional curve exponent b", "depth_exp", 0.1, 0.6, 0.30, 0.01, container=c[0],
         help="depth ∝ (drainage area)^b. Published regional curves: about 0.3 to 0.42.")
-    num("Manning's n of the channels", "channel_n", 0.020, 0.150, 0.040, 0.005, "%.3f", container=c[2],
-        help="Chow (1959): 0.040 is the normal value for clean winding streams and for gravel-bed mountain streams.")
+    sel("Where does this value come from?", "exp_source", EXP_SOURCES, EXP_SOURCES[0], container=c[1])
+
+    st.markdown("##### c. Manning's n of the channels")
+    manning_guide()
+    c = st.columns([1, 1])
+    num("Manning's n of the channels", "channel_n", 0.020, 0.150, 0.040, 0.005, "%.3f", container=c[0])
+    sel("Where does this value come from?", "n_source", N_SOURCES, N_SOURCES[0], container=c[1])
+
+    st.markdown("##### d. Where channels start")
+    start_guide()
     c = st.columns(3)
     num("Channels start at an upstream area of (km²)", "channel_km2", 0.01, 100.0, 0.5, 0.05, container=c[0],
-        help="Check against the satellite image: the drawn streams should match visible channels.")
+        help="Check against the satellite image or toposheet: the drawn streams should match real channels.")
     num("Minimum slope (m/m)", "min_slope", 0.00001, 0.01, 0.0005, 0.0001, "%.5f", container=c[1],
         help="A numerical floor: a zero slope would give an infinite travel time. Tested in the sensitivity check.")
     num("Number of isochrone intervals", "n_bands", 4, 20, 10, 1, container=c[2])
+    if ss.get("start_checked") is None:
+        st.caption("After computing the results, open the travel time map, switch the background to **Satellite**, "
+                   "and check that the blue streams start where real channels start. If not, come back and change "
+                   "this value.")
 
     miss = settings_ok()
     if miss:
@@ -1184,11 +1379,11 @@ def settings_table(R):
                                                             if P("lc_source") == LC_WC else "User choice")),
         ("Overland flow", "V = k S^0.5, k by NRCS flow type", "NEH 630 Ch. 15, Table 15-3 (USDA-NRCS, 2010)"),
         ("Sheet flow", "Tt = 0.007 (n L)^0.8 / (P2^0.5 S^0.4), L up to 100 ft", "NEH 630 Ch. 15, eq. 15-8; TR-55 (1986)"),
-        ("2-year 24-hour rainfall P2 (mm)", P("p2_mm"), "User input"),
+        ("2-year 24-hour rainfall P2 (mm)", P("p2_mm"), f"User input: {P('p2_source')}"),
         ("Channel flow", "Manning, V = R^(2/3) S^(1/2) / n at bankfull", "NEH 630 Ch. 15; Chow (1959)"),
-        ("Bankfull mean depth at the outlet (m)", P("depth_out"), "User input"),
-        ("Regional curve exponent b", P("depth_exp"), "Dunne and Leopold (1978) regional curves"),
-        ("Manning's n of channels", P("channel_n"), "Chow (1959)"),
+        ("Bankfull mean depth at the outlet (m)", P("depth_out"), f"User input: {P('depth_source')}"),
+        ("Regional curve exponent b", P("depth_exp"), f"{P('exp_source')} (regional curves: Dunne and Leopold, 1978)"),
+        ("Manning's n of channels", P("channel_n"), P("n_source")),
         ("Channel start area (km2)", P("channel_km2"), "User choice, checked against imagery (NEH 630 Ch. 15)"),
         ("Minimum slope (m/m)", P("min_slope"), "Numerical floor; tested in sensitivity check"),
         ("Channel slope", "Drop over about 1 km downstream on the filled DEM", "Processing choice"),
