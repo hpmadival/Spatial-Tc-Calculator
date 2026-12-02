@@ -50,9 +50,16 @@ def copernicus_tile_names(west, south, east, north):
     return names
 
 
-def fetch_copernicus(bounds_ll):
-    """Download Copernicus 30 m DEM for (west, south, east, north) in degrees.
+def fetch_copernicus(bounds_ll, res_m=30.0):
+    """Download Copernicus DEM for (west, south, east, north) in degrees.
+
+    res_m is the cell size wanted. For big areas the tiles are read at a coarser
+    cell size straight from the server (the files carry ready-made reduced
+    copies), so a 500 km area does not need gigabytes of memory.
     Returns (array, transform, crs) in EPSG:4326."""
+    lat0 = 0.5 * (bounds_ll[1] + bounds_ll[3])
+    dlat = max(res_m, 30.0) / 111320.0
+    dlon = dlat / max(math.cos(math.radians(lat0)), 0.2)
     names = copernicus_tile_names(*bounds_ll)
     with rasterio.Env(**GDAL_ENV):
         srcs = []
@@ -64,7 +71,7 @@ def fetch_copernicus(bounds_ll):
         if not srcs:
             raise RuntimeError("No Copernicus DEM tiles could be read for this area. "
                                "It may be over the sea, or the DEM server could not be reached.")
-        arr, tr = merge(srcs, bounds=bounds_ll, nodata=-9999.0)
+        arr, tr = merge(srcs, bounds=bounds_ll, res=(dlon, dlat), nodata=-9999.0)
         crs = srcs[0].crs
         for s in srcs:
             s.close()
@@ -78,15 +85,21 @@ def read_dem_bytes(data):
         return arr, ds.transform, ds.crs, ds.nodata
 
 
-def choose_resolution(bounds_utm, wanted):
+RES_STEPS = (30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 250.0, 350.0, 500.0, 750.0, 1000.0)
+
+
+def choose_resolution(bounds_utm, wanted, max_cells=MAX_CELLS):
+    """Smallest standard cell size that keeps the grid under max_cells."""
     w = bounds_utm[2] - bounds_utm[0]
     h = bounds_utm[3] - bounds_utm[1]
     if wanted != "Automatic":
-        return float(wanted), False
-    for r in (30.0, 60.0, 90.0, 120.0, 180.0, 250.0):
-        if (w / r) * (h / r) <= MAX_CELLS:
+        r = float(wanted)
+        if (w / r) * (h / r) <= max_cells * 1.05:
+            return r, False
+    for r in RES_STEPS:
+        if (w / r) * (h / r) <= max_cells:
             return r, r > 30
-    return 250.0, True
+    return RES_STEPS[-1], True
 
 
 def to_utm(arr, tr, crs, nodata, epsg, bounds_utm, res):
@@ -101,9 +114,11 @@ def to_utm(arr, tr, crs, nodata, epsg, bounds_utm, res):
     out = np.full((ny, nx), np.nan, dtype="float32")
     src = np.where((arr == nodata) if nodata is not None else np.zeros_like(arr, bool), np.nan, arr)
     src = np.where(src < -1000, np.nan, src).astype("float32")
+    # averaging when making cells bigger, smooth interpolation otherwise
+    resampling = Resampling.average if res > 45 else Resampling.bilinear
     reproject(src, out, src_transform=tr, src_crs=crs, src_nodata=np.nan,
               dst_transform=dst_tr, dst_crs=f"EPSG:{epsg}", dst_nodata=np.nan,
-              resampling=Resampling.bilinear)
+              resampling=resampling)
     return out, dst_tr, f"EPSG:{epsg}"
 
 
@@ -238,7 +253,7 @@ def isochrone_lines(travel_h, inside, tr, crs, band_w, tmax, dx):
     """Smooth isochrone lines (equal travel time) from the travel-time grid."""
     import contourpy
     from scipy.ndimage import gaussian_filter
-    ts = np.ma.masked_invalid(smooth_in_mask(travel_h, inside))
+    ts = np.ma.masked_invalid(smooth_in_mask(travel_h, inside, 1.5))
     ny, nx = ts.shape
     xs = tr.c + (np.arange(nx) + 0.5) * tr.a
     ys = tr.f + (np.arange(ny) + 0.5) * tr.e
@@ -248,8 +263,8 @@ def isochrone_lines(travel_h, inside, tr, crs, band_w, tmax, dx):
     while lev < tmax - 1e-9:
         for seg in gen.lines(lev):
             if len(seg) >= 3:
-                g = LineString(seg).simplify(dx * 0.5)
-                if g.length > 3 * dx:
+                g = LineString(seg).simplify(dx * 0.75)
+                if g.length > 12 * dx:
                     rows.append({"Travel time (h)": round(float(lev), 4), "geometry": g})
         lev += band_w
     return gpd.GeoDataFrame(rows, geometry="geometry", crs=crs) if rows else \
